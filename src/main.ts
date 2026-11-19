@@ -387,13 +387,17 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
         return doorbell;
     }
 
-    private lockForNativeId(nativeId: string): AbbDoorLock {
+    lockForNativeId(nativeId: string): AbbDoorLock {
         let lock = this.locks.get(nativeId);
         if (!lock) {
             lock = new AbbDoorLock(this, nativeId);
             this.locks.set(nativeId, lock);
         }
         return lock;
+    }
+
+    releaseLock(nativeId: string): void {
+        this.locks.delete(nativeId);
     }
 
     async unlockButtonEntityId(nativeId: string): Promise<string> {
@@ -996,31 +1000,29 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
         });
     }
 
-    async getDevice(nativeId: string): Promise<AbbDoorbell | AbbStreamingSwitch | AbbDoorLock> {
+    async getDevice(nativeId: string): Promise<AbbDoorbell | AbbStreamingSwitch> {
         if (nativeId === STREAMING_SWITCH_NATIVE_ID)
             return this.streamingSwitch;
-        if (nativeId.startsWith(LOCK_NATIVE_ID_PREFIX))
-            return this.lockForNativeId(nativeId);
         return this.deviceForNativeId(nativeId);
     }
 
     async releaseDevice(_id: string, _nativeId: string): Promise<void> {
         if (_nativeId === STREAMING_SWITCH_NATIVE_ID)
             return;
-        if (_nativeId.startsWith(LOCK_NATIVE_ID_PREFIX)) {
-            this.locks.delete(_nativeId);
-            return;
-        }
         await this.deviceForNativeId(_nativeId).stopIntercom();
     }
 
-    private doorbellInterfaces(nativeId: string): ScryptedInterface[] {
+    private doorbellInterfaces(nativeId: string, hasLock: boolean): ScryptedInterface[] {
         const interfaces = [
             ScryptedInterface.VideoCamera,
             ScryptedInterface.Camera,
             ScryptedInterface.Intercom,
             ScryptedInterface.BinarySensor,
         ];
+        // The lock is the doorbell's child so HomeKit can merge it into the
+        // doorbell accessory, the way it merges a camera's light.
+        if (hasLock)
+            interfaces.push(ScryptedInterface.DeviceProvider);
         if (nativeId === NATIVE_ID)
             interfaces.push(ScryptedInterface.Settings);
         return interfaces;
@@ -1065,6 +1067,9 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
 
         this.deviceNames.clear();
         const cameras = config?.cameras.length ? config.cameras : [];
+        const lockOwners = new Set(cameras
+            .filter(camera => camera.unlockButtonEntityId)
+            .map(camera => cameraNativeId(camera, config!.cameraEntityId)));
         const devices = cameras.map(camera => {
             const nativeId = cameraNativeId(camera, config!.cameraEntityId);
             const defaultName = cleanCameraName(camera.name);
@@ -1077,7 +1082,7 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
                 nativeId,
                 name,
                 type: ScryptedDeviceType.Doorbell,
-                interfaces: this.doorbellInterfaces(nativeId),
+                interfaces: this.doorbellInterfaces(nativeId, lockOwners.has(nativeId)),
                 refresh: needsRefresh,
                 info: {
                     manufacturer: 'ABB',
@@ -1094,34 +1099,7 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
                 nativeId: NATIVE_ID,
                 name: configuredName || 'Front Door',
                 type: ScryptedDeviceType.Doorbell,
-                interfaces: this.doorbellInterfaces(NATIVE_ID),
-                refresh: needsRefresh,
-                info: {
-                    manufacturer: 'ABB',
-                    model: 'Welcome via Home Assistant',
-                    ip: normalizeBaseUrl(this.getSetting('haBaseUrl')).replace(/^https?:\/\//, ''),
-                },
-            });
-        }
-
-        for (const camera of cameras) {
-            if (!camera.unlockButtonEntityId)
-                continue;
-            const nativeId = lockNativeId(camera, config!.cameraEntityId);
-            // Sub-cameras of one station share its door button.
-            if (devices.some(device => device.nativeId === nativeId))
-                continue;
-            const doorName = this.deviceNames.get(cameraNativeId(camera, config!.cameraEntityId))
-                || cleanCameraName(camera.name);
-            const name = `${doorName} Lock`;
-            this.deviceNames.set(nativeId, name);
-            devices.push({
-                nativeId,
-                name,
-                type: ScryptedDeviceType.Lock,
-                interfaces: [
-                    ScryptedInterface.Lock,
-                ],
+                interfaces: this.doorbellInterfaces(NATIVE_ID, false),
                 refresh: needsRefresh,
                 info: {
                     manufacturer: 'ABB',
@@ -1153,13 +1131,38 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
         await sdk.deviceManager.onDevicesChanged({
             devices,
         });
+        const locks = [];
+        for (const doorbell of devices) {
+            if (doorbell.type !== ScryptedDeviceType.Doorbell)
+                continue;
+            const lock = lockOwners.has(doorbell.nativeId)
+                ? {
+                    nativeId: LOCK_NATIVE_ID_PREFIX + doorbell.nativeId,
+                    name: `${doorbell.name} Lock`,
+                    type: ScryptedDeviceType.Lock,
+                    interfaces: [
+                        ScryptedInterface.Lock,
+                    ],
+                    refresh: needsRefresh,
+                    info: doorbell.info,
+                }
+                : undefined;
+            if (lock) {
+                this.deviceNames.set(lock.nativeId, lock.name);
+                locks.push(lock);
+            }
+            await sdk.deviceManager.onDevicesChanged({
+                providerNativeId: doorbell.nativeId,
+                devices: lock ? [lock] : [],
+            });
+        }
         if (needsRefresh)
             this.storage.setItem('deviceRefreshVersion', DEVICE_REFRESH_VERSION);
         for (const device of devices)
             this.updateVisibleDeviceName(device.nativeId, device.name);
-        for (const device of devices) {
-            if (device.type === ScryptedDeviceType.Lock)
-                this.lockForNativeId(device.nativeId).reportInitialState();
+        for (const lock of locks) {
+            this.updateVisibleDeviceName(lock.nativeId, lock.name);
+            this.lockForNativeId(lock.nativeId).reportInitialState();
         }
         for (const device of devices) {
             if (device.type !== ScryptedDeviceType.Doorbell)
@@ -1453,7 +1456,7 @@ class AbbDoorLock extends ScryptedDeviceBase implements Lock {
     }
 }
 
-class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Intercom, BinarySensor, Settings {
+class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Intercom, BinarySensor, Settings, DeviceProvider {
     private intercom?: IntercomSession;
     private sessionCounter = 0;
     private ringClearTimer?: NodeJS.Timeout;
@@ -1469,6 +1472,14 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
 
     async putSetting(key: string, value: SettingValue): Promise<void> {
         return this.provider.putSetting(key, value);
+    }
+
+    async getDevice(nativeId: string): Promise<AbbDoorLock> {
+        return this.provider.lockForNativeId(nativeId);
+    }
+
+    async releaseDevice(_id: string, nativeId: string): Promise<void> {
+        this.provider.releaseLock(nativeId);
     }
 
     updateRingState(state: boolean): void {
