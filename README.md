@@ -25,6 +25,12 @@ Each doorbell provides:
 - `Intercom`: HomeKit microphone audio, converted to 8 kHz mono PCM16LE and sent
   to the HA talkback services.
 
+For every station Home Assistant can open, the plugin also creates a `Lock`
+device named after the station. Unlocking it presses the station's door button
+in Home Assistant; it shows unlocked for five seconds and then locked again,
+or jammed for five seconds when Home Assistant rejects the press. Locking does
+nothing to the door. Locks need ABB Welcome integration 1.8.0-dev7 or newer.
+
 The plugin also exposes a `Streaming Enabled` switch. Turn it on from Scrypted or
 HomeKit when you want to manually arm streaming for testing.
 
@@ -40,6 +46,11 @@ HomeKit when you want to manually arm streaming for testing.
 5. Use **Refresh Discovery** after adding, removing, or renaming ABB Welcome
    stations in Home Assistant.
 6. Add the Scrypted doorbells to the Scrypted HomeKit plugin.
+7. To open the door from Apple Home, add the station's lock to the HomeKit
+   plugin too and put it in the **same room** as the doorbell. Apple Home then
+   shows the lock in the doorbell's live view and ring notification. The lock
+   is a separate HomeKit accessory, because Scrypted's HomeKit plugin cannot
+   attach a lock to a doorbell accessory.
 
 The plugin automatically discovers the ABB camera entities, snapshot image
 entity, streaming switch, ring sensor, station ids, and HA `lan_rtsp_url`.

@@ -4,6 +4,8 @@ import sdk, {
     DeviceProvider,
     FFmpegInput,
     Intercom,
+    Lock,
+    LockState,
     MediaObject,
     OnOff,
     RequestMediaStreamOptions,
@@ -26,6 +28,9 @@ const WebSocket = require('ws');
 
 const NATIVE_ID = 'front-door';
 const STREAMING_SWITCH_NATIVE_ID = 'streaming-enabled';
+const LOCK_NATIVE_ID_PREFIX = 'lock-';
+// A door opener is momentary: the lock reads unlocked for the station's open time.
+const LOCK_RELOCK_MS = 5000;
 const AUTO_DISCOVERY_TTL_MS = 30_000;
 const DEVICE_REFRESH_VERSION = '2026-05-25-multi-station-media-ids';
 const LAST_DISCOVERED_CONFIG_STORAGE_KEY = 'lastDiscoveredConfig';
@@ -101,6 +106,8 @@ interface DiscoveredCamera {
     stationId: string;
     rtspUrl: string;
     imageEntityId: string;
+    // Absent from discovery cached before locks existed and for stations HA cannot open.
+    unlockButtonEntityId?: string;
 }
 
 interface IntercomSession {
@@ -195,6 +202,10 @@ function cameraNativeId(camera: DiscoveredCamera, primaryEntityId: string): stri
     if (camera.stationId)
         return `station-${nativeIdSlug(camera.stationId)}`;
     return `entity-${nativeIdSlug(camera.entityId)}`;
+}
+
+function lockNativeId(camera: DiscoveredCamera, primaryEntityId: string): string {
+    return LOCK_NATIVE_ID_PREFIX + cameraNativeId(camera, primaryEntityId);
 }
 
 function isStoredDiscoveredCamera(value: any): value is DiscoveredCamera {
@@ -343,6 +354,7 @@ function streamTimingPrefix(deviceName: string, startedAt: number, step: string)
 class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, Settings {
     private doorbells = new Map<string, AbbDoorbell>();
     private streamingSwitch = new AbbStreamingSwitch(this, STREAMING_SWITCH_NATIVE_ID);
+    private locks = new Map<string, AbbDoorLock>();
     private deviceNames = new Map<string, string>();
     private startedAt = Date.now();
     private pollTimer?: NodeJS.Timeout;
@@ -373,6 +385,24 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
             this.doorbells.set(nativeId, doorbell);
         }
         return doorbell;
+    }
+
+    private lockForNativeId(nativeId: string): AbbDoorLock {
+        let lock = this.locks.get(nativeId);
+        if (!lock) {
+            lock = new AbbDoorLock(this, nativeId);
+            this.locks.set(nativeId, lock);
+        }
+        return lock;
+    }
+
+    async unlockButtonEntityId(nativeId: string): Promise<string> {
+        const config = await this.getAutoConfig();
+        const camera = config.cameras.find(item =>
+            item.unlockButtonEntityId && lockNativeId(item, config.cameraEntityId) === nativeId);
+        if (!camera?.unlockButtonEntityId)
+            throw new Error(`No ABB Welcome door button is mapped to Scrypted lock ${nativeId}`);
+        return camera.unlockButtonEntityId;
     }
 
     getSetting(key: SettingKey): string {
@@ -874,6 +904,9 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
             stationId: stationIdFromCamera(state),
             rtspUrl: isValidRtspUrl(state.attributes?.lan_rtsp_url) ? state.attributes.lan_rtsp_url : '',
             imageEntityId: this.findImageEntityForCamera(states, state)?.entity_id || '',
+            unlockButtonEntityId: typeof state.attributes?.unlock_button_entity_id === 'string'
+                ? state.attributes.unlock_button_entity_id
+                : undefined,
         }));
         const manualCamera = this.getSetting('cameraEntityId').trim();
         const camera = cameras.find(state => state.entity_id === manualCamera)
@@ -963,15 +996,21 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
         });
     }
 
-    async getDevice(nativeId: string): Promise<AbbDoorbell | AbbStreamingSwitch> {
+    async getDevice(nativeId: string): Promise<AbbDoorbell | AbbStreamingSwitch | AbbDoorLock> {
         if (nativeId === STREAMING_SWITCH_NATIVE_ID)
             return this.streamingSwitch;
+        if (nativeId.startsWith(LOCK_NATIVE_ID_PREFIX))
+            return this.lockForNativeId(nativeId);
         return this.deviceForNativeId(nativeId);
     }
 
     async releaseDevice(_id: string, _nativeId: string): Promise<void> {
         if (_nativeId === STREAMING_SWITCH_NATIVE_ID)
             return;
+        if (_nativeId.startsWith(LOCK_NATIVE_ID_PREFIX)) {
+            this.locks.delete(_nativeId);
+            return;
+        }
         await this.deviceForNativeId(_nativeId).stopIntercom();
     }
 
@@ -1065,6 +1104,33 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
             });
         }
 
+        for (const camera of cameras) {
+            if (!camera.unlockButtonEntityId)
+                continue;
+            const nativeId = lockNativeId(camera, config!.cameraEntityId);
+            // Sub-cameras of one station share its door button.
+            if (devices.some(device => device.nativeId === nativeId))
+                continue;
+            const doorName = this.deviceNames.get(cameraNativeId(camera, config!.cameraEntityId))
+                || cleanCameraName(camera.name);
+            const name = `${doorName} Lock`;
+            this.deviceNames.set(nativeId, name);
+            devices.push({
+                nativeId,
+                name,
+                type: ScryptedDeviceType.Lock,
+                interfaces: [
+                    ScryptedInterface.Lock,
+                ],
+                refresh: needsRefresh,
+                info: {
+                    manufacturer: 'ABB',
+                    model: 'Welcome via Home Assistant',
+                    ip: normalizeBaseUrl(this.getSetting('haBaseUrl')).replace(/^https?:\/\//, ''),
+                },
+            });
+        }
+
         if (config?.streamingSwitchEntityId) {
             devices.push({
                 nativeId: STREAMING_SWITCH_NATIVE_ID,
@@ -1091,6 +1157,10 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
             this.storage.setItem('deviceRefreshVersion', DEVICE_REFRESH_VERSION);
         for (const device of devices)
             this.updateVisibleDeviceName(device.nativeId, device.name);
+        for (const device of devices) {
+            if (device.type === ScryptedDeviceType.Lock)
+                this.lockForNativeId(device.nativeId).reportInitialState();
+        }
         for (const device of devices) {
             if (device.type !== ScryptedDeviceType.Doorbell)
                 continue;
@@ -1339,6 +1409,47 @@ class AbbStreamingSwitch extends ScryptedDeviceBase implements OnOff {
         const entityId = await this.entityId();
         await this.provider.callHaService('switch', 'turn_off', { entity_id: entityId });
         this.on = false;
+    }
+}
+
+class AbbDoorLock extends ScryptedDeviceBase implements Lock {
+    private relockTimer?: NodeJS.Timeout;
+
+    constructor(private provider: AbbDoorbellProvider, nativeId: string) {
+        super(nativeId);
+    }
+
+    // HomeKit needs a state before the first unlock; a door opener rests locked.
+    reportInitialState(): void {
+        if (!this.lockState)
+            this.lockState = LockState.Locked;
+    }
+
+    private settle(state: LockState): void {
+        this.lockState = state;
+        clearTimeout(this.relockTimer);
+        this.relockTimer = setTimeout(() => {
+            this.lockState = LockState.Locked;
+        }, LOCK_RELOCK_MS);
+    }
+
+    async lock(): Promise<void> {
+        clearTimeout(this.relockTimer);
+        this.lockState = LockState.Locked;
+    }
+
+    async unlock(): Promise<void> {
+        try {
+            const entityId = await this.provider.unlockButtonEntityId(this.nativeId!);
+            await this.provider.callHaService('button', 'press', { entity_id: entityId });
+        }
+        catch (e) {
+            // HomeKit never sees a rejected unlock; without a state change it
+            // would show "Unlocking…" forever.
+            this.settle(LockState.Jammed);
+            throw e;
+        }
+        this.settle(LockState.Unlocked);
     }
 }
 
