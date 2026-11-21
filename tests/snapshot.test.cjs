@@ -1,41 +1,6 @@
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const { join } = require('node:path');
 const { test } = require('node:test');
-const { runInNewContext } = require('node:vm');
-const ts = require('typescript');
-
-const filename = join(__dirname, '../src/main.ts');
-const { outputText } = ts.transpileModule(readFileSync(filename, 'utf8'), {
-    compilerOptions: {
-        module: ts.ModuleKind.CommonJS,
-        target: ts.ScriptTarget.ES2022,
-        esModuleInterop: true,
-    },
-    fileName: filename,
-});
-const pluginExports = {};
-runInNewContext(outputText, {
-    exports: pluginExports,
-    Buffer,
-    require(id) {
-        if (id !== '@scrypted/sdk')
-            return require(id);
-        return {
-            ScryptedDeviceBase: class {
-                constructor(nativeId) {
-                    this.id = nativeId;
-                    this.console = { warn() {} };
-                }
-            },
-            mediaManager: {
-                async createMediaObject(data, mimeType, options) {
-                    return { data, mimeType, ...options };
-                },
-            },
-        };
-    },
-}, { filename });
+const AbbDoorbellProvider = require('./plugin.cjs');
 
 const stations = [
     { nativeId: 'front-door', entityId: 'camera.abb_welcome_front', stationId: '01' },
@@ -45,7 +10,7 @@ const currentImage = Buffer.from('current image entity snapshot');
 
 function snapshotFixture(override = '') {
     // Skip provider startup so the test only exercises discovery and snapshots.
-    const provider = Object.create(pluginExports.default.prototype);
+    const provider = Object.create(AbbDoorbellProvider.prototype);
     const settings = new Map([
         ['imageEntityId', override],
         ['cameraEntityId', stations[0].entityId],

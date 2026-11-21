@@ -599,7 +599,7 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
                 group: 'HomeKit Pickup Safety',
                 type: 'boolean',
                 value: this.blockAppleHomeHubPreviewSetting(),
-                description: 'Reject matching local HomeKit preview streams during a ring. Manual Home app viewing and remote viewing through the Home Hub remain allowed.',
+                description: 'Reject matching local HomeKit preview streams during a ring. Manual Home app viewing and remote viewing through the Home Hub remain allowed. Not applied while the HA option "Preview a ringing call without answering" is on.',
             },
             {
                 key: 'blockedHomeKitClientIds',
@@ -1343,6 +1343,13 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
         );
     }
 
+    async previewsRingWithoutAnswering(nativeId: string): Promise<boolean> {
+        const config = await this.getResolvedConfigForNativeId(nativeId);
+        // Read live: the option can change in HA without a discovery event.
+        const state = await this.callHa(`/api/states/${encodeURIComponent(config.cameraEntityId)}`) as HaState;
+        return state?.attributes?.preview_before_answer === true;
+    }
+
     ringPreviewBlockMs(): number {
         return Math.max(0, Number(this.getSetting('ringPreviewBlockSeconds')) || DEFAULT_RING_PREVIEW_BLOCK_SECONDS) * 1000;
     }
@@ -1549,7 +1556,7 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
         this.console.log(
             `${streamTimingPrefix(deviceName, startedAt, 'request')} options=${JSON.stringify(requestSummary)}`,
         );
-        this.rejectBlockedHomeKitRingPreview(_options);
+        await this.rejectBlockedHomeKitRingPreview(_options);
         if (!isHomeKitStreamRequest(_options)) {
             this.console.warn(
                 `${streamTimingPrefix(deviceName, startedAt, 'blocked')} non-HomeKit stream request`,
@@ -1625,7 +1632,7 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
         return mediaObject;
     }
 
-    private rejectBlockedHomeKitRingPreview(options?: RequestMediaStreamOptions): void {
+    private async rejectBlockedHomeKitRingPreview(options?: RequestMediaStreamOptions): Promise<void> {
         const raw = options as any;
         if (!raw || raw.destinationType !== HOMEKIT_DESTINATION_TYPE)
             return;
@@ -1650,6 +1657,16 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
 
         if (!this.provider.blockedHomeKitClientIds().has(clientId))
             return;
+
+        // HA then only previews the ringing call, so an automatic preview no
+        // longer takes it away from the indoor stations.
+        if (await this.provider.previewsRingWithoutAnswering(this.doorNativeId)) {
+            this.console.log(
+                `allowed HomeKit ring preview for ${this.provider.deviceName(this.doorNativeId)} from ${clientId}: ` +
+                'HA previews a ringing call without answering',
+            );
+            return;
+        }
 
         this.console.warn(
             `blocked HomeKit ring preview for ${this.provider.deviceName(this.doorNativeId)} from ${clientId} ` +

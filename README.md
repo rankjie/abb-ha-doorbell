@@ -97,6 +97,11 @@ listed IPs are rejected. Manual Home app viewing is still allowed, and remote
 Home app viewing through the same hub is still allowed because only local
 preview requests are blocked.
 
+The block is not applied while the Home Assistant integration option **Preview
+a ringing call without answering** is on (ABB Welcome 1.8.0-dev13 or newer). A
+stream opened during a ring then only watches the call, and it is answered
+when someone talks.
+
 ## Streaming behavior
 
 The plugin only starts an ABB intercom stream for HomeKit live view requests. It
