@@ -253,23 +253,23 @@ export class RingOnlyFeed {
         this.connectTimer = setTimeout(() => this.close('no viewer connected'), FEED_CONNECT_TIMEOUT_MS);
         this.connectTimer.unref?.();
         return [
-            // Audio first: a raw input opens at once, so both inputs start
-            // together and ffmpeg keeps them in sync.
-            '-f',
-            'alaw',
-            '-ar',
-            String(FEED_AUDIO_BYTES_PER_SECOND),
-            '-i',
-            `tcp://127.0.0.1:${serverPort(this.audioServer)}`,
+            // Video first, audio second. ffmpeg opens its inputs in this order
+            // and counts each one's time from its own first packet, then
+            // plays the two side by side. ffmpeg 6 also reads two seconds of
+            // a raw audio input before it opens the next one: with audio
+            // first the door's sound ran that far behind its picture for the
+            // whole stream. This way audio begins the moment video is open.
             // The video sources switch, so their timestamps jump: use arrival time.
             '-use_wallclock_as_timestamps',
             '1',
             '-analyzeduration',
             '0',
+            // 2 KB holds the SPS; more would wait on the 5 fps picture.
             '-probesize',
-            '32768',
-            '-fflags',
-            'nobuffer',
+            '2048',
+            // Not -fflags nobuffer: that drops what the probe read, the
+            // picture's key frame with it, and the viewer then decodes nothing
+            // until the next one a second later.
             // Decode each frame as it arrives: frame-threaded decoding holds
             // back a frame per thread, seconds at the picture's 5 fps.
             '-flags',
@@ -278,6 +278,16 @@ export class RingOnlyFeed {
             'mpegts',
             '-i',
             `tcp://127.0.0.1:${serverPort(this.videoServer)}`,
+            // One packet tells ffmpeg all there is to know about raw A-law;
+            // ffmpeg 6 would otherwise read fifty before it starts.
+            '-probesize',
+            '32',
+            '-f',
+            'alaw',
+            '-ar',
+            String(FEED_AUDIO_BYTES_PER_SECOND),
+            '-i',
+            `tcp://127.0.0.1:${serverPort(this.audioServer)}`,
         ];
     }
 
@@ -318,6 +328,8 @@ export class RingOnlyFeed {
             this.tick();
         }
         else {
+            // ffmpeg opens this input right after the video one, so audio
+            // paced from now starts in step with the picture.
             this.audioStartedAt = Date.now();
             this.audioWritten = 0;
             this.audioTimer = setInterval(() => this.pumpAudio(), FEED_AUDIO_TICK_MS);
