@@ -156,8 +156,8 @@ const FEED_CONNECT_TIMEOUT_MS = 20000;
 // A-law at 8 kHz mono is one byte per sample.
 const FEED_AUDIO_BYTES_PER_SECOND = 8000;
 const FEED_AUDIO_TICK_MS = 20;
-const FEED_AUDIO_PREBUFFER_BYTES = 480;
-const FEED_AUDIO_MAX_BUFFER_BYTES = 3200;
+const FEED_AUDIO_PREBUFFER_BYTES = 800;
+const FEED_AUDIO_MAX_BUFFER_BYTES = 4000;
 const ALAW_SILENCE = 0xd5;
 
 type FeedSource = 'placeholder' | 'live';
@@ -250,6 +250,10 @@ export class RingOnlyFeed {
             '32768',
             '-fflags',
             'nobuffer',
+            // Decode each frame as it arrives: frame-threaded decoding holds
+            // back a frame per thread, seconds at the picture's 5 fps.
+            '-flags',
+            'low_delay',
             '-f',
             'mpegts',
             '-i',
