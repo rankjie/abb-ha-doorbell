@@ -125,7 +125,27 @@ interface IntercomSession {
     sending: boolean;
     stopped: boolean;
     stderr: string;
+    stats: TalkbackStats;
 }
+
+interface TalkbackStats {
+    windowStartedAt: number;
+    pcmBytes: number;
+    droppedChunks: number;
+    calls: number;
+    rttTotalMs: number;
+    rttMaxMs: number;
+}
+
+function newTalkbackStats(): TalkbackStats {
+    return { windowStartedAt: Date.now(), pcmBytes: 0, droppedChunks: 0, calls: 0, rttTotalMs: 0, rttMaxMs: 0 };
+}
+
+// Talkback audio older than this is dropped rather than sent: a backlog
+// would otherwise stay in front of live speech for the rest of the call.
+const TALK_MAX_QUEUED_MS = 300;
+const TALK_START_RETRY_MS = 250;
+const TALK_STATS_INTERVAL_MS = 5000;
 
 function normalizeBaseUrl(url: string): string {
     return url.replace(/\/+$/, '');
@@ -157,7 +177,7 @@ const FEED_CONNECT_TIMEOUT_MS = 20000;
 const FEED_AUDIO_BYTES_PER_SECOND = 8000;
 const FEED_AUDIO_TICK_MS = 20;
 const FEED_AUDIO_PREBUFFER_BYTES = 800;
-const FEED_AUDIO_MAX_BUFFER_BYTES = 4000;
+const FEED_AUDIO_MAX_BUFFER_BYTES = 2400;
 const ALAW_SILENCE = 0xd5;
 
 type FeedSource = 'placeholder' | 'live';
@@ -2198,6 +2218,7 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
             sending: false,
             stopped: false,
             stderr: '',
+            stats: newTalkbackStats(),
         };
 
         try {
@@ -2209,6 +2230,11 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
                 '-loglevel',
                 'warning',
                 '-nostdin',
+                // Hand each decoded microphone frame on at once.
+                '-fflags',
+                'nobuffer',
+                '-flags',
+                'low_delay',
                 ...inputArguments,
                 '-vn',
                 '-ac',
@@ -2217,6 +2243,8 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
                 '8000',
                 '-acodec',
                 'pcm_s16le',
+                '-flush_packets',
+                '1',
                 '-f',
                 's16le',
                 'pipe:1',
@@ -2350,7 +2378,7 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
             }
             catch (e) {
                 lastError = e;
-                await sleep(500);
+                await sleep(TALK_START_RETRY_MS);
             }
         } while (Date.now() < deadline);
         throw lastError;
@@ -2362,14 +2390,18 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
 
         const chunkMs = Math.max(40, Math.min(250, Number(this.provider.getSetting('talkChunkMs')) || 100));
         const bytesPerChunk = Math.max(320, Math.round(8000 * 2 * chunkMs / 1000));
+        session.stats.pcmBytes += chunk.length;
         session.buffer = Buffer.concat([session.buffer, chunk]);
         while (session.buffer.length >= bytesPerChunk) {
             session.queue.push(session.buffer.subarray(0, bytesPerChunk));
             session.buffer = session.buffer.subarray(bytesPerChunk);
         }
 
-        while (session.queue.length > 12)
+        const maxQueued = Math.max(1, Math.ceil(TALK_MAX_QUEUED_MS / chunkMs));
+        while (session.queue.length > maxQueued) {
             session.queue.shift();
+            session.stats.droppedChunks++;
+        }
 
         this.pumpPcm(session).catch(e => this.console.warn('talkback PCM pump failed', e));
     }
@@ -2379,24 +2411,44 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
             return;
         session.sending = true;
         try {
+            if (!session.talkbackStarted && session.queue.length && !session.stopped && this.intercom === session) {
+                await this.startHaTalkbackWithRetry(session.targetData);
+                session.talkbackStarted = true;
+                // Speech captured while the call was being answered is already
+                // late; the door hears live speech instead of that backlog.
+                session.queue.length = 0;
+                this.console.log(`ABB HA intercom session ${session.talkbackSessionId} started after first PCM`);
+            }
             while (!session.stopped && this.intercom === session && session.queue.length) {
-                const pcm = session.queue.shift();
-                if (!pcm)
-                    continue;
-                if (!session.talkbackStarted) {
-                    await this.startHaTalkbackWithRetry(session.targetData);
-                    session.talkbackStarted = true;
-                    this.console.log(`ABB HA intercom session ${session.talkbackSessionId} started after first PCM`);
-                }
+                // One call carries everything queued, so a slow HA round trip
+                // cannot let a backlog build up behind it.
+                const pcm = Buffer.concat(session.queue.splice(0));
+                const sentAt = Date.now();
                 await this.provider.callHaService('abb_welcome', 'talk_pcm16le', {
                     ...session.targetData,
                     pcm16le: pcm.toString('base64'),
                 });
+                this.recordTalkbackCall(session, Date.now() - sentAt);
             }
         }
         finally {
             session.sending = false;
         }
+    }
+
+    private recordTalkbackCall(session: IntercomSession, rttMs: number): void {
+        const stats = session.stats;
+        stats.calls++;
+        stats.rttTotalMs += rttMs;
+        stats.rttMaxMs = Math.max(stats.rttMaxMs, rttMs);
+        const elapsed = Date.now() - stats.windowStartedAt;
+        if (elapsed < TALK_STATS_INTERVAL_MS)
+            return;
+        this.console.log(
+            `talkback ${session.talkbackSessionId}: received ${(stats.pcmBytes / 16000).toFixed(2)} s of speech in ${(elapsed / 1000).toFixed(2)} s, `
+            + `dropped ${stats.droppedChunks} late chunks, ${stats.calls} HA calls rtt avg ${Math.round(stats.rttTotalMs / stats.calls)} ms max ${stats.rttMaxMs} ms`,
+        );
+        session.stats = newTalkbackStats();
     }
 }
 
