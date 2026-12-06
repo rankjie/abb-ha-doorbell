@@ -170,7 +170,7 @@ function waitingForRingPicturePath(): Promise<string> {
 }
 
 const FEED_TS_PACKET_BYTES = 188;
-const FEED_POLL_MS = 1000;
+const FEED_POLL_MS = 250;
 const FEED_LIVE_RETRY_MS = 3000;
 const FEED_CONNECT_TIMEOUT_MS = 20000;
 // A-law at 8 kHz mono is one byte per sample.
