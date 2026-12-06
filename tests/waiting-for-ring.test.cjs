@@ -1,5 +1,4 @@
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
 const AbbDoorbellProvider = require('./plugin.cjs');
 
@@ -44,28 +43,27 @@ async function doorbellWithCamera(cameraAttributes = {}) {
     return { doorbell, camera };
 }
 
-function loopedPicture(media) {
+function feedInputs(media) {
     const args = media.ffmpegInput.inputArguments;
     assert.equal(media.ffmpegInput.url, undefined);
-    assert.equal(args[args.indexOf('-loop') + 1], '1');
-    return readFileSync(args[args.indexOf('-i') + 1]);
+    assert.equal(media.ffmpegInput.mediaStreamOptions.id, 'ring-only-feed');
+    const inputs = args.flatMap((arg, i) => arg === '-i' ? [[args[i - 1], args[i + 1]]] : []);
+    assert.equal(inputs.length, 2);
+    assert.equal(inputs[0][0], '8000');
+    assert.match(inputs[0][1], /^tcp:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(inputs[1][0], 'mpegts');
+    assert.equal(args[args.indexOf('alaw') - 1], '-f');
+    assert.match(inputs[1][1], /^tcp:\/\/127\.0\.0\.1:\d+$/);
 }
 
-test('a ring-only station without a call streams the waiting-for-ring picture', async () => {
+test('a ring-only station without a call streams the switching feed', async () => {
     const { doorbell } = await doorbellWithCamera({ ring_only: true, door_call_active: false });
-    const media = await doorbell.getVideoStream(homeKitRequest());
-
-    const picture = loopedPicture(media);
-    assert.deepEqual(picture.subarray(0, 3), JPEG_START);
-    assert.ok(picture.length > 1000, 'the placeholder is a real picture');
-    assert.ok(media.ffmpegInput.inputArguments.includes('anullsrc=r=8000:cl=mono'));
-    assert.equal(media.ffmpegInput.mediaStreamOptions.id, 'waiting-for-ring');
+    feedInputs(await doorbell.getVideoStream(homeKitRequest()));
 });
 
-test('a ring-only station during its call streams the station', async () => {
+test('a ring-only station during its call streams the switching feed too', async () => {
     const { doorbell } = await doorbellWithCamera({ ring_only: true, door_call_active: true });
-    const media = await doorbell.getVideoStream(homeKitRequest());
-    assert.equal(media.ffmpegInput.url, RTSP_URL);
+    feedInputs(await doorbell.getVideoStream(homeKitRequest()));
 });
 
 test('a station without ring_only streams the station as before', async () => {
@@ -77,8 +75,8 @@ test('a station without ring_only streams the station as before', async () => {
 test('a ring-only station without a call shows the waiting picture as its snapshot', async () => {
     const { doorbell } = await doorbellWithCamera({ ring_only: true, door_call_active: false });
     const picture = await doorbell.takePicture();
-    const streamed = loopedPicture(await doorbell.getVideoStream(homeKitRequest()));
-    assert.deepEqual(picture.data, streamed);
+    assert.deepEqual(picture.data.subarray(0, 3), JPEG_START);
+    assert.ok(picture.data.length > 1000, 'the placeholder is a real picture');
 });
 
 test('a snapshot during the call keeps the plain fallback', async () => {

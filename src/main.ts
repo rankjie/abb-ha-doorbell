@@ -21,8 +21,9 @@ import sdk, {
     Settings,
     VideoCamera,
 } from '@scrypted/sdk';
-import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
+import { ChildProcess, ChildProcessWithoutNullStreams, spawn } from 'child_process';
 import { randomUUID } from 'crypto';
+import { AddressInfo, createServer, Server, Socket } from 'net';
 import { writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -146,6 +147,347 @@ function waitingForRingPicturePath(): Promise<string> {
         });
     }
     return waitingForRingPicture;
+}
+
+const FEED_TS_PACKET_BYTES = 188;
+const FEED_POLL_MS = 1000;
+const FEED_LIVE_RETRY_MS = 3000;
+const FEED_CONNECT_TIMEOUT_MS = 20000;
+// A-law at 8 kHz mono is one byte per sample.
+const FEED_AUDIO_BYTES_PER_SECOND = 8000;
+const FEED_AUDIO_TICK_MS = 20;
+const FEED_AUDIO_PREBUFFER_BYTES = 480;
+const FEED_AUDIO_MAX_BUFFER_BYTES = 3200;
+const ALAW_SILENCE = 0xd5;
+
+type FeedSource = 'placeholder' | 'live';
+
+export interface RingOnlyFeedOptions {
+    ffmpegPath: string;
+    placeholderPath: string;
+    /** Whether the door rings or is in a call with HA, so it sends video. */
+    callActive(): Promise<boolean>;
+    /** ffmpeg input arguments for the door's live stream. */
+    liveInputArguments(): Promise<string[]>;
+    console: { log(...args: any[]): void; warn(...args: any[]): void };
+    pollMs?: number;
+}
+
+interface FeedProducer {
+    source: FeedSource;
+    process: ChildProcess;
+    remainder: Buffer;
+    stopped: boolean;
+    startedAt: number;
+    audioServer?: Server;
+}
+
+function listenOnLoopback(onConnection: (socket: Socket) => void): Promise<Server> {
+    return new Promise((resolve, reject) => {
+        const server = createServer(onConnection);
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+            server.unref();
+            resolve(server);
+        });
+    });
+}
+
+function serverPort(server: Server): number {
+    return (server.address() as AddressInfo).port;
+}
+
+/**
+ * One HomeKit stream for a door that sends video only while it rings or
+ * during its call. Video reaches HomeKit's ffmpeg as MPEG-TS over a loopback
+ * socket: the waiting-for-ring picture between calls, the door's own video
+ * during one, switched as calls start and end. Audio is a separate A-law
+ * socket paced in real time: silence, or the door's sound while it sends
+ * some. So a viewer who opened the camera before the ring sees and hears the
+ * door without reopening it, and the stream outlives the call.
+ */
+export class RingOnlyFeed {
+    private videoServer?: Server;
+    private audioServer?: Server;
+    private video?: Socket;
+    private audio?: Socket;
+    private current?: FeedProducer;
+    private next?: FeedProducer;
+    private doorAudio: Buffer[] = [];
+    private doorAudioBytes = 0;
+    private doorAudioPlaying = false;
+    private audioTimer?: NodeJS.Timeout;
+    private audioStartedAt = 0;
+    private audioWritten = 0;
+    private pollTimer?: NodeJS.Timeout;
+    private connectTimer?: NodeJS.Timeout;
+    private polling = false;
+    private lastLiveAttempt = 0;
+    private closed = false;
+
+    constructor(private options: RingOnlyFeedOptions) {}
+
+    async open(): Promise<string[]> {
+        this.videoServer = await listenOnLoopback(socket => this.attach('video', socket));
+        this.audioServer = await listenOnLoopback(socket => this.attach('audio', socket));
+        this.connectTimer = setTimeout(() => this.close('no viewer connected'), FEED_CONNECT_TIMEOUT_MS);
+        this.connectTimer.unref?.();
+        return [
+            // Audio first: a raw input opens at once, so both inputs start
+            // together and ffmpeg keeps them in sync.
+            '-f',
+            'alaw',
+            '-ar',
+            String(FEED_AUDIO_BYTES_PER_SECOND),
+            '-i',
+            `tcp://127.0.0.1:${serverPort(this.audioServer)}`,
+            // The video sources switch, so their timestamps jump: use arrival time.
+            '-use_wallclock_as_timestamps',
+            '1',
+            '-analyzeduration',
+            '0',
+            '-probesize',
+            '32768',
+            '-fflags',
+            'nobuffer',
+            '-f',
+            'mpegts',
+            '-i',
+            `tcp://127.0.0.1:${serverPort(this.videoServer)}`,
+        ];
+    }
+
+    close(reason: string): void {
+        if (this.closed)
+            return;
+        this.closed = true;
+        this.options.console.log(`ring-only feed closed: ${reason}`);
+        for (const timer of [this.pollTimer, this.connectTimer])
+            if (timer)
+                clearTimeout(timer);
+        if (this.audioTimer)
+            clearInterval(this.audioTimer);
+        if (this.pollTimer)
+            clearInterval(this.pollTimer);
+        this.stop(this.current);
+        this.stop(this.next);
+        this.current = this.next = undefined;
+        this.video?.destroy();
+        this.audio?.destroy();
+        this.videoServer?.close();
+        this.audioServer?.close();
+    }
+
+    private attach(kind: 'video' | 'audio', socket: Socket): void {
+        if (this.closed || this[kind]) {
+            socket.destroy();
+            return;
+        }
+        this[kind] = socket;
+        socket.setNoDelay(true);
+        socket.on('error', () => this.close(`${kind} viewer socket failed`));
+        socket.on('close', () => this.close(`${kind} viewer disconnected`));
+        if (this.video && this.audio && this.connectTimer)
+            clearTimeout(this.connectTimer);
+        if (kind === 'video') {
+            this.pollTimer = setInterval(() => this.tick(), this.options.pollMs ?? FEED_POLL_MS);
+            this.tick();
+        }
+        else {
+            this.audioStartedAt = Date.now();
+            this.audioWritten = 0;
+            this.audioTimer = setInterval(() => this.pumpAudio(), FEED_AUDIO_TICK_MS);
+        }
+    }
+
+    private async tick(): Promise<void> {
+        if (this.polling || this.closed)
+            return;
+        this.polling = true;
+        try {
+            let active: boolean;
+            try {
+                active = await this.options.callActive();
+            }
+            catch (e) {
+                this.options.console.warn('ring-only feed: call state read failed', e);
+                active = this.current?.source === 'live';
+            }
+            if (this.closed || this.next)
+                return;
+            const want: FeedSource = active ? 'live' : 'placeholder';
+            if (this.current?.source === want)
+                return;
+            if (want === 'placeholder' || Date.now() - this.lastLiveAttempt < FEED_LIVE_RETRY_MS) {
+                if (want === 'placeholder' || !this.current)
+                    await this.switchTo('placeholder');
+                return;
+            }
+            this.lastLiveAttempt = Date.now();
+            let inputArguments: string[];
+            try {
+                inputArguments = await this.options.liveInputArguments();
+            }
+            catch (e) {
+                this.options.console.warn('ring-only feed: live stream unavailable', e);
+                if (!this.current)
+                    await this.switchTo('placeholder');
+                return;
+            }
+            if (!this.closed && !this.next)
+                await this.switchTo('live', inputArguments);
+        }
+        finally {
+            this.polling = false;
+        }
+    }
+
+    private async switchTo(source: FeedSource, liveInputArguments: string[] = []): Promise<void> {
+        if (this.closed)
+            return;
+        this.stop(this.next);
+        const producer: FeedProducer = {
+            source,
+            process: undefined as any,
+            remainder: Buffer.alloc(0),
+            stopped: false,
+            startedAt: Date.now(),
+        };
+        this.next = producer;
+        let args: string[];
+        if (source === 'placeholder') {
+            args = [
+                '-hide_banner', '-loglevel', 'error',
+                '-re', '-loop', '1', '-framerate', '5', '-i', this.options.placeholderPath,
+                '-map', '0:v', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+                '-pix_fmt', 'yuv420p', '-g', '5',
+                '-f', 'mpegts', 'pipe:1',
+            ];
+        }
+        else {
+            // Copying keeps ffmpeg from waiting for door audio, which only
+            // starts once the call is answered.
+            producer.audioServer = await listenOnLoopback(socket => {
+                socket.on('data', chunk => this.onDoorAudio(producer, chunk));
+                socket.on('error', () => {});
+            });
+            if (this.closed || this.next !== producer) {
+                producer.audioServer.close();
+                return;
+            }
+            args = [
+                '-hide_banner', '-loglevel', 'error',
+                ...liveInputArguments,
+                '-map', '0:v:0', '-c:v', 'copy', '-f', 'mpegts', 'pipe:1',
+                '-map', '0:a:0', '-c:a', 'copy', '-f', 'alaw',
+                `tcp://127.0.0.1:${serverPort(producer.audioServer)}`,
+            ];
+        }
+        const child = spawn(this.options.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        producer.process = child;
+        child.stdout.on('data', (chunk: Buffer) => this.onVideo(producer, chunk));
+        child.stderr.on('data', (chunk: Buffer) => {
+            const text = chunk.toString().trim();
+            if (text && !producer.stopped)
+                this.options.console.warn(`ring-only feed ${source} ffmpeg: ${text}`);
+        });
+        child.on('error', e => this.options.console.warn(`ring-only feed ${source} ffmpeg failed`, e));
+        child.on('exit', (code, signal) => this.onExit(producer, code, signal));
+    }
+
+    private onVideo(producer: FeedProducer, chunk: Buffer): void {
+        if (producer === this.next) {
+            // The new source has output: hand over at a packet boundary.
+            this.stop(this.current);
+            this.current = producer;
+            this.next = undefined;
+            this.doorAudio = [];
+            this.doorAudioBytes = 0;
+            this.doorAudioPlaying = false;
+            this.options.console.log(`ring-only feed now shows the ${producer.source === 'live' ? 'live door' : 'waiting-for-ring picture'}`);
+        }
+        if (producer !== this.current || !this.video)
+            return;
+        const data = producer.remainder.length ? Buffer.concat([producer.remainder, chunk]) : chunk;
+        const whole = data.length - (data.length % FEED_TS_PACKET_BYTES);
+        producer.remainder = data.subarray(whole);
+        if (whole)
+            this.video.write(data.subarray(0, whole));
+    }
+
+    private onExit(producer: FeedProducer, code: number | null, signal: NodeJS.Signals | null): void {
+        producer.audioServer?.close();
+        if (this.closed || producer.stopped)
+            return;
+        producer.stopped = true;
+        this.options.console.log(`ring-only feed ${producer.source} source ended code=${code} signal=${signal || ''}`);
+        if (producer.source === 'placeholder' && Date.now() - producer.startedAt < 2000) {
+            this.close('the waiting-for-ring picture failed to stream');
+            return;
+        }
+        if (producer === this.next) {
+            this.next = undefined;
+            if (!this.current)
+                this.switchTo('placeholder').catch(e => this.close(`placeholder failed: ${e}`));
+            return;
+        }
+        if (producer === this.current) {
+            this.current = undefined;
+            // The call ended: show the picture again until the next ring.
+            this.switchTo('placeholder').catch(e => this.close(`placeholder failed: ${e}`));
+        }
+    }
+
+    private stop(producer?: FeedProducer): void {
+        if (!producer || producer.stopped)
+            return;
+        producer.stopped = true;
+        producer.process?.kill('SIGKILL');
+        producer.audioServer?.close();
+    }
+
+    private onDoorAudio(producer: FeedProducer, chunk: Buffer): void {
+        if (producer !== this.current)
+            return;
+        this.doorAudio.push(chunk);
+        this.doorAudioBytes += chunk.length;
+        // Keep latency bounded if the door sends faster than real time.
+        while (this.doorAudioBytes > FEED_AUDIO_MAX_BUFFER_BYTES) {
+            const drop = Math.min(this.doorAudio[0].length, this.doorAudioBytes - FEED_AUDIO_MAX_BUFFER_BYTES);
+            this.takeDoorAudio(Buffer.alloc(drop), drop);
+        }
+    }
+
+    private takeDoorAudio(into: Buffer, wanted: number): number {
+        let filled = 0;
+        while (filled < wanted && this.doorAudio.length) {
+            const head = this.doorAudio[0];
+            const count = Math.min(head.length, wanted - filled);
+            head.copy(into, filled, 0, count);
+            filled += count;
+            if (count === head.length)
+                this.doorAudio.shift();
+            else
+                this.doorAudio[0] = head.subarray(count);
+        }
+        this.doorAudioBytes -= filled;
+        return filled;
+    }
+
+    private pumpAudio(): void {
+        if (!this.audio || this.closed)
+            return;
+        const due = Math.floor((Date.now() - this.audioStartedAt) * FEED_AUDIO_BYTES_PER_SECOND / 1000) - this.audioWritten;
+        if (due <= 0)
+            return;
+        const out = Buffer.alloc(due, ALAW_SILENCE);
+        if (!this.doorAudioPlaying && this.doorAudioBytes >= FEED_AUDIO_PREBUFFER_BYTES)
+            this.doorAudioPlaying = true;
+        if (this.doorAudioPlaying && this.takeDoorAudio(out, due) < due)
+            this.doorAudioPlaying = false;
+        this.audio.write(out);
+        this.audioWritten += due;
+    }
 }
 
 function settingString(value: SettingValue): string {
@@ -1587,9 +1929,15 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
         // hold a usable stream URL — that keeps doorbell pickup fast on the
         // common warm-cache path instead of dumping every HA entity each time.
         const cachedConfig = await this.provider.getResolvedConfigForNativeId(this.doorNativeId);
-        if (await this.waitingForRing(cachedConfig.cameraEntityId)) {
-            logStep('waiting-for-ring', 'ring-only station has no call: serving the placeholder');
-            return this.waitingForRingStream();
+        const callState = await this.doorCallState(cachedConfig.cameraEntityId);
+        if (callState.ringOnly) {
+            logStep(
+                'ring-only-feed',
+                callState.callActive
+                    ? 'door call active: live video, then the waiting-for-ring picture'
+                    : 'no call: the waiting-for-ring picture until the door rings',
+            );
+            return this.ringOnlyFeedStream(cachedConfig.cameraEntityId, (_options as any)?.refresh === true);
         }
         if (isValidRtspUrl(cachedConfig.rtspUrl)) {
             logStep('refreshAutoConfig:skip-cached');
@@ -1731,54 +2079,79 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
     }
 
     /**
-     * True for a station that streams only while it rings or during its call
-     * (HA's ring_only attribute) and has no such call now. Its indoor station
-     * rejects a call that HA starts, so a stream request would only fail.
+     * A ring-only station (HA's ring_only attribute) streams only while it
+     * rings or during its call: its indoor station rejects a call that HA
+     * starts, so between calls a stream request would only fail.
      */
-    private async waitingForRing(cameraEntityId: string): Promise<boolean> {
+    private async doorCallState(cameraEntityId: string): Promise<{ ringOnly: boolean; callActive: boolean }> {
         if (!cameraEntityId)
-            return false;
+            return { ringOnly: false, callActive: false };
         try {
             const state = await this.provider.callHa(`/api/states/${encodeURIComponent(cameraEntityId)}`);
             const attributes = state?.attributes || {};
-            return attributes.ring_only === true && attributes.door_call_active === false;
+            return {
+                ringOnly: attributes.ring_only === true,
+                callActive: attributes.door_call_active === true,
+            };
         }
         catch (e) {
             this.console.warn(`call state read failed for ${cameraEntityId}`, e);
-            return false;
+            return { ringOnly: false, callActive: false };
         }
     }
 
+    /** True for a ring-only station with no call now. */
+    private async waitingForRing(cameraEntityId: string): Promise<boolean> {
+        const { ringOnly, callActive } = await this.doorCallState(cameraEntityId);
+        return ringOnly && !callActive;
+    }
+
     /**
-     * A looping still picture that says the door sends video only while it
-     * rings, with silent audio so HomeKit's audio output has a source.
+     * One stream for a ring-only station that shows the waiting-for-ring
+     * picture between calls and the door during one (see RingOnlyFeed).
      */
-    private async waitingForRingStream(): Promise<MediaObject> {
-        const picture = await waitingForRingPicturePath();
+    private async ringOnlyFeedStream(cameraEntityId: string, skipArm: boolean): Promise<MediaObject> {
+        const feed = new RingOnlyFeed({
+            ffmpegPath: await sdk.mediaManager.getFFmpegPath(),
+            placeholderPath: await waitingForRingPicturePath(),
+            callActive: async () => {
+                const state = await this.provider.callHa(`/api/states/${encodeURIComponent(cameraEntityId)}`);
+                return state?.attributes?.door_call_active === true;
+            },
+            liveInputArguments: async () => {
+                if (!skipArm && !this.provider.streamAutoArmSuppressed()) {
+                    try {
+                        await this.provider.ensureStreaming(this.doorNativeId);
+                    }
+                    catch (e) {
+                        this.console.warn('arming HA streaming failed', e);
+                    }
+                }
+                const cached = await this.provider.getResolvedConfigForNativeId(this.doorNativeId);
+                if (!isValidRtspUrl(cached.rtspUrl))
+                    await this.provider.refreshAutoConfig();
+                const rtspUrl = await this.getRtspUrl();
+                return [...RTSP_FFMPEG_INPUT_OPTIONS, '-i', rtspUrl];
+            },
+            console: this.console,
+        });
         const ffmpegInput: FFmpegInput = {
-            inputArguments: [
-                '-re',
-                '-loop',
-                '1',
-                '-framerate',
-                '5',
-                '-i',
-                picture,
-                '-re',
-                '-f',
-                'lavfi',
-                '-i',
-                'anullsrc=r=8000:cl=mono',
-            ],
+            inputArguments: await feed.open(),
             mediaStreamOptions: {
                 ...this.streamOptions(),
-                id: 'waiting-for-ring',
+                id: 'ring-only-feed',
                 container: undefined,
             },
         };
-        return sdk.mediaManager.createFFmpegMediaObject(ffmpegInput, {
-            sourceId: this.id,
-        });
+        try {
+            return await sdk.mediaManager.createFFmpegMediaObject(ffmpegInput, {
+                sourceId: this.id,
+            });
+        }
+        catch (e) {
+            feed.close('creating the media object failed');
+            throw e;
+        }
     }
 
     private async fetchHaEntityPicture(entityId: string): Promise<Buffer | undefined> {
