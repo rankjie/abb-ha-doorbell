@@ -21,8 +21,12 @@ import sdk, {
     Settings,
     VideoCamera,
 } from '@scrypted/sdk';
-import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
+import { ChildProcess, ChildProcessWithoutNullStreams, spawn } from 'child_process';
 import { randomUUID } from 'crypto';
+import { AddressInfo, createServer, Server, Socket } from 'net';
+import { writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
 const WebSocket = require('ws');
 
@@ -121,7 +125,27 @@ interface IntercomSession {
     sending: boolean;
     stopped: boolean;
     stderr: string;
+    stats: TalkbackStats;
 }
+
+interface TalkbackStats {
+    windowStartedAt: number;
+    pcmBytes: number;
+    droppedChunks: number;
+    calls: number;
+    rttTotalMs: number;
+    rttMaxMs: number;
+}
+
+function newTalkbackStats(): TalkbackStats {
+    return { windowStartedAt: Date.now(), pcmBytes: 0, droppedChunks: 0, calls: 0, rttTotalMs: 0, rttMaxMs: 0 };
+}
+
+// Talkback audio older than this is dropped rather than sent: a backlog
+// would otherwise stay in front of live speech for the rest of the call.
+const TALK_MAX_QUEUED_MS = 300;
+const TALK_START_RETRY_MS = 250;
+const TALK_STATS_INTERVAL_MS = 5000;
 
 function normalizeBaseUrl(url: string): string {
     return url.replace(/\/+$/, '');
@@ -129,6 +153,377 @@ function normalizeBaseUrl(url: string): string {
 
 function sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+let waitingForRingPicture: Promise<string> | undefined;
+
+/** Writes the waiting-for-ring picture once, for ffmpeg to loop. */
+function waitingForRingPicturePath(): Promise<string> {
+    if (!waitingForRingPicture) {
+        const path = join(tmpdir(), 'abb-ha-doorbell-waiting-for-ring.jpg');
+        waitingForRingPicture = writeFile(path, WAITING_FOR_RING_JPEG).then(() => path);
+        waitingForRingPicture.catch(() => {
+            waitingForRingPicture = undefined;
+        });
+    }
+    return waitingForRingPicture;
+}
+
+const FEED_TS_PACKET_BYTES = 188;
+const FEED_POLL_MS = 250;
+const FEED_LIVE_RETRY_MS = 3000;
+const FEED_CONNECT_TIMEOUT_MS = 20000;
+// A-law at 8 kHz mono is one byte per sample.
+const FEED_AUDIO_BYTES_PER_SECOND = 8000;
+const FEED_AUDIO_TICK_MS = 20;
+const FEED_AUDIO_PREBUFFER_BYTES = 800;
+const FEED_AUDIO_MAX_BUFFER_BYTES = 2400;
+const ALAW_SILENCE = 0xd5;
+
+type FeedSource = 'placeholder' | 'live';
+
+export interface RingOnlyFeedOptions {
+    ffmpegPath: string;
+    placeholderPath: string;
+    /** Whether the door rings or is in a call with HA, so it sends video. */
+    callActive(): Promise<boolean>;
+    /** ffmpeg input arguments for the door's live stream. */
+    liveInputArguments(): Promise<string[]>;
+    console: { log(...args: any[]): void; warn(...args: any[]): void };
+    pollMs?: number;
+}
+
+interface FeedProducer {
+    source: FeedSource;
+    process: ChildProcess;
+    remainder: Buffer;
+    stopped: boolean;
+    startedAt: number;
+    audioServer?: Server;
+}
+
+function listenOnLoopback(onConnection: (socket: Socket) => void): Promise<Server> {
+    return new Promise((resolve, reject) => {
+        const server = createServer(onConnection);
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+            server.unref();
+            resolve(server);
+        });
+    });
+}
+
+function serverPort(server: Server): number {
+    return (server.address() as AddressInfo).port;
+}
+
+/**
+ * One HomeKit stream for a door that sends video only while it rings or
+ * during its call. Video reaches HomeKit's ffmpeg as MPEG-TS over a loopback
+ * socket: the waiting-for-ring picture between calls, the door's own video
+ * during one, switched as calls start and end. Audio is a separate A-law
+ * socket paced in real time: silence, or the door's sound while it sends
+ * some. So a viewer who opened the camera before the ring sees and hears the
+ * door without reopening it, and the stream outlives the call.
+ */
+export class RingOnlyFeed {
+    private videoServer?: Server;
+    private audioServer?: Server;
+    private video?: Socket;
+    private audio?: Socket;
+    private current?: FeedProducer;
+    private next?: FeedProducer;
+    private doorAudio: Buffer[] = [];
+    private doorAudioBytes = 0;
+    private doorAudioPlaying = false;
+    private audioTimer?: NodeJS.Timeout;
+    private audioStartedAt = 0;
+    private audioWritten = 0;
+    private pollTimer?: NodeJS.Timeout;
+    private connectTimer?: NodeJS.Timeout;
+    private polling = false;
+    private lastLiveAttempt = 0;
+    private closed = false;
+
+    constructor(private options: RingOnlyFeedOptions) {}
+
+    async open(): Promise<string[]> {
+        this.videoServer = await listenOnLoopback(socket => this.attach('video', socket));
+        this.audioServer = await listenOnLoopback(socket => this.attach('audio', socket));
+        this.connectTimer = setTimeout(() => this.close('no viewer connected'), FEED_CONNECT_TIMEOUT_MS);
+        this.connectTimer.unref?.();
+        return [
+            // Video first, audio second. ffmpeg opens its inputs in this order
+            // and counts each one's time from its own first packet, then
+            // plays the two side by side. ffmpeg 6 also reads two seconds of
+            // a raw audio input before it opens the next one: with audio
+            // first the door's sound ran that far behind its picture for the
+            // whole stream. This way audio begins the moment video is open.
+            // The video sources switch, so their timestamps jump: use arrival time.
+            '-use_wallclock_as_timestamps',
+            '1',
+            '-analyzeduration',
+            '0',
+            // 2 KB holds the SPS; more would wait on the 5 fps picture.
+            '-probesize',
+            '2048',
+            // Not -fflags nobuffer: that drops what the probe read, the
+            // picture's key frame with it, and the viewer then decodes nothing
+            // until the next one a second later.
+            // Decode each frame as it arrives: frame-threaded decoding holds
+            // back a frame per thread, seconds at the picture's 5 fps.
+            '-flags',
+            'low_delay',
+            '-f',
+            'mpegts',
+            '-i',
+            `tcp://127.0.0.1:${serverPort(this.videoServer)}`,
+            // One packet tells ffmpeg all there is to know about raw A-law;
+            // ffmpeg 6 would otherwise read fifty before it starts.
+            '-probesize',
+            '32',
+            '-f',
+            'alaw',
+            '-ar',
+            String(FEED_AUDIO_BYTES_PER_SECOND),
+            '-i',
+            `tcp://127.0.0.1:${serverPort(this.audioServer)}`,
+        ];
+    }
+
+    close(reason: string): void {
+        if (this.closed)
+            return;
+        this.closed = true;
+        this.options.console.log(`ring-only feed closed: ${reason}`);
+        for (const timer of [this.pollTimer, this.connectTimer])
+            if (timer)
+                clearTimeout(timer);
+        if (this.audioTimer)
+            clearInterval(this.audioTimer);
+        if (this.pollTimer)
+            clearInterval(this.pollTimer);
+        this.stop(this.current);
+        this.stop(this.next);
+        this.current = this.next = undefined;
+        this.video?.destroy();
+        this.audio?.destroy();
+        this.videoServer?.close();
+        this.audioServer?.close();
+    }
+
+    private attach(kind: 'video' | 'audio', socket: Socket): void {
+        if (this.closed || this[kind]) {
+            socket.destroy();
+            return;
+        }
+        this[kind] = socket;
+        socket.setNoDelay(true);
+        socket.on('error', () => this.close(`${kind} viewer socket failed`));
+        socket.on('close', () => this.close(`${kind} viewer disconnected`));
+        if (this.video && this.audio && this.connectTimer)
+            clearTimeout(this.connectTimer);
+        if (kind === 'video') {
+            this.pollTimer = setInterval(() => this.tick(), this.options.pollMs ?? FEED_POLL_MS);
+            this.tick();
+        }
+        else {
+            // ffmpeg opens this input right after the video one, so audio
+            // paced from now starts in step with the picture.
+            this.audioStartedAt = Date.now();
+            this.audioWritten = 0;
+            this.audioTimer = setInterval(() => this.pumpAudio(), FEED_AUDIO_TICK_MS);
+        }
+    }
+
+    private async tick(): Promise<void> {
+        if (this.polling || this.closed)
+            return;
+        this.polling = true;
+        try {
+            let active: boolean;
+            try {
+                active = await this.options.callActive();
+            }
+            catch (e) {
+                this.options.console.warn('ring-only feed: call state read failed', e);
+                active = this.current?.source === 'live';
+            }
+            if (this.closed || this.next)
+                return;
+            const want: FeedSource = active ? 'live' : 'placeholder';
+            if (this.current?.source === want)
+                return;
+            if (want === 'placeholder' || Date.now() - this.lastLiveAttempt < FEED_LIVE_RETRY_MS) {
+                if (want === 'placeholder' || !this.current)
+                    await this.switchTo('placeholder');
+                return;
+            }
+            this.lastLiveAttempt = Date.now();
+            let inputArguments: string[];
+            try {
+                inputArguments = await this.options.liveInputArguments();
+            }
+            catch (e) {
+                this.options.console.warn('ring-only feed: live stream unavailable', e);
+                if (!this.current)
+                    await this.switchTo('placeholder');
+                return;
+            }
+            if (!this.closed && !this.next)
+                await this.switchTo('live', inputArguments);
+        }
+        finally {
+            this.polling = false;
+        }
+    }
+
+    private async switchTo(source: FeedSource, liveInputArguments: string[] = []): Promise<void> {
+        if (this.closed)
+            return;
+        this.stop(this.next);
+        const producer: FeedProducer = {
+            source,
+            process: undefined as any,
+            remainder: Buffer.alloc(0),
+            stopped: false,
+            startedAt: Date.now(),
+        };
+        this.next = producer;
+        let args: string[];
+        if (source === 'placeholder') {
+            args = [
+                '-hide_banner', '-loglevel', 'error',
+                '-re', '-loop', '1', '-framerate', '5', '-i', this.options.placeholderPath,
+                '-map', '0:v', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+                '-pix_fmt', 'yuv420p', '-g', '5',
+                '-f', 'mpegts', 'pipe:1',
+            ];
+        }
+        else {
+            // Copying keeps ffmpeg from waiting for door audio, which only
+            // starts once the call is answered.
+            producer.audioServer = await listenOnLoopback(socket => {
+                socket.on('data', chunk => this.onDoorAudio(producer, chunk));
+                socket.on('error', () => {});
+            });
+            if (this.closed || this.next !== producer) {
+                producer.audioServer.close();
+                return;
+            }
+            args = [
+                '-hide_banner', '-loglevel', 'error',
+                ...liveInputArguments,
+                '-map', '0:v:0', '-c:v', 'copy', '-f', 'mpegts', 'pipe:1',
+                '-map', '0:a:0', '-c:a', 'copy', '-f', 'alaw',
+                `tcp://127.0.0.1:${serverPort(producer.audioServer)}`,
+            ];
+        }
+        const child = spawn(this.options.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        producer.process = child;
+        child.stdout.on('data', (chunk: Buffer) => this.onVideo(producer, chunk));
+        child.stderr.on('data', (chunk: Buffer) => {
+            const text = chunk.toString().trim();
+            if (text && !producer.stopped)
+                this.options.console.warn(`ring-only feed ${source} ffmpeg: ${text}`);
+        });
+        child.on('error', e => this.options.console.warn(`ring-only feed ${source} ffmpeg failed`, e));
+        child.on('exit', (code, signal) => this.onExit(producer, code, signal));
+    }
+
+    private onVideo(producer: FeedProducer, chunk: Buffer): void {
+        if (producer === this.next) {
+            // The new source has output: hand over at a packet boundary.
+            this.stop(this.current);
+            this.current = producer;
+            this.next = undefined;
+            this.doorAudio = [];
+            this.doorAudioBytes = 0;
+            this.doorAudioPlaying = false;
+            this.options.console.log(`ring-only feed now shows the ${producer.source === 'live' ? 'live door' : 'waiting-for-ring picture'}`);
+        }
+        if (producer !== this.current || !this.video)
+            return;
+        const data = producer.remainder.length ? Buffer.concat([producer.remainder, chunk]) : chunk;
+        const whole = data.length - (data.length % FEED_TS_PACKET_BYTES);
+        producer.remainder = data.subarray(whole);
+        if (whole)
+            this.video.write(data.subarray(0, whole));
+    }
+
+    private onExit(producer: FeedProducer, code: number | null, signal: NodeJS.Signals | null): void {
+        producer.audioServer?.close();
+        if (this.closed || producer.stopped)
+            return;
+        producer.stopped = true;
+        this.options.console.log(`ring-only feed ${producer.source} source ended code=${code} signal=${signal || ''}`);
+        if (producer.source === 'placeholder' && Date.now() - producer.startedAt < 2000) {
+            this.close('the waiting-for-ring picture failed to stream');
+            return;
+        }
+        if (producer === this.next) {
+            this.next = undefined;
+            if (!this.current)
+                this.switchTo('placeholder').catch(e => this.close(`placeholder failed: ${e}`));
+            return;
+        }
+        if (producer === this.current) {
+            this.current = undefined;
+            // The call ended: show the picture again until the next ring.
+            this.switchTo('placeholder').catch(e => this.close(`placeholder failed: ${e}`));
+        }
+    }
+
+    private stop(producer?: FeedProducer): void {
+        if (!producer || producer.stopped)
+            return;
+        producer.stopped = true;
+        producer.process?.kill('SIGKILL');
+        producer.audioServer?.close();
+    }
+
+    private onDoorAudio(producer: FeedProducer, chunk: Buffer): void {
+        if (producer !== this.current)
+            return;
+        this.doorAudio.push(chunk);
+        this.doorAudioBytes += chunk.length;
+        // Keep latency bounded if the door sends faster than real time.
+        while (this.doorAudioBytes > FEED_AUDIO_MAX_BUFFER_BYTES) {
+            const drop = Math.min(this.doorAudio[0].length, this.doorAudioBytes - FEED_AUDIO_MAX_BUFFER_BYTES);
+            this.takeDoorAudio(Buffer.alloc(drop), drop);
+        }
+    }
+
+    private takeDoorAudio(into: Buffer, wanted: number): number {
+        let filled = 0;
+        while (filled < wanted && this.doorAudio.length) {
+            const head = this.doorAudio[0];
+            const count = Math.min(head.length, wanted - filled);
+            head.copy(into, filled, 0, count);
+            filled += count;
+            if (count === head.length)
+                this.doorAudio.shift();
+            else
+                this.doorAudio[0] = head.subarray(count);
+        }
+        this.doorAudioBytes -= filled;
+        return filled;
+    }
+
+    private pumpAudio(): void {
+        if (!this.audio || this.closed)
+            return;
+        const due = Math.floor((Date.now() - this.audioStartedAt) * FEED_AUDIO_BYTES_PER_SECOND / 1000) - this.audioWritten;
+        if (due <= 0)
+            return;
+        const out = Buffer.alloc(due, ALAW_SILENCE);
+        if (!this.doorAudioPlaying && this.doorAudioBytes >= FEED_AUDIO_PREBUFFER_BYTES)
+            this.doorAudioPlaying = true;
+        if (this.doorAudioPlaying && this.takeDoorAudio(out, due) < due)
+            this.doorAudioPlaying = false;
+        this.audio.write(out);
+        this.audioWritten += due;
+    }
 }
 
 function settingString(value: SettingValue): string {
@@ -1570,6 +1965,16 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
         // hold a usable stream URL — that keeps doorbell pickup fast on the
         // common warm-cache path instead of dumping every HA entity each time.
         const cachedConfig = await this.provider.getResolvedConfigForNativeId(this.doorNativeId);
+        const callState = await this.doorCallState(cachedConfig.cameraEntityId);
+        if (callState.ringOnly) {
+            logStep(
+                'ring-only-feed',
+                callState.callActive
+                    ? 'door call active: live video, then the waiting-for-ring picture'
+                    : 'no call: the waiting-for-ring picture until the door rings',
+            );
+            return this.ringOnlyFeedStream(cachedConfig.cameraEntityId, (_options as any)?.refresh === true);
+        }
         if (isValidRtspUrl(cachedConfig.rtspUrl)) {
             logStep('refreshAutoConfig:skip-cached');
         }
@@ -1703,10 +2108,86 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
         const imageEntityId = this.provider.getSetting('imageEntityId').trim();
         const image = (imageEntityId && await this.fetchHaEntityPicture(imageEntityId))
             || await this.fetchHaEntityPicture(config.cameraEntityId)
-            || FALLBACK_JPEG;
+            || (await this.waitingForRing(config.cameraEntityId) ? WAITING_FOR_RING_JPEG : FALLBACK_JPEG);
         return sdk.mediaManager.createMediaObject(image, 'image/jpeg', {
             sourceId: this.id,
         });
+    }
+
+    /**
+     * A ring-only station (HA's ring_only attribute) streams only while it
+     * rings or during its call: its indoor station rejects a call that HA
+     * starts, so between calls a stream request would only fail.
+     */
+    private async doorCallState(cameraEntityId: string): Promise<{ ringOnly: boolean; callActive: boolean }> {
+        if (!cameraEntityId)
+            return { ringOnly: false, callActive: false };
+        try {
+            const state = await this.provider.callHa(`/api/states/${encodeURIComponent(cameraEntityId)}`);
+            const attributes = state?.attributes || {};
+            return {
+                ringOnly: attributes.ring_only === true,
+                callActive: attributes.door_call_active === true,
+            };
+        }
+        catch (e) {
+            this.console.warn(`call state read failed for ${cameraEntityId}`, e);
+            return { ringOnly: false, callActive: false };
+        }
+    }
+
+    /** True for a ring-only station with no call now. */
+    private async waitingForRing(cameraEntityId: string): Promise<boolean> {
+        const { ringOnly, callActive } = await this.doorCallState(cameraEntityId);
+        return ringOnly && !callActive;
+    }
+
+    /**
+     * One stream for a ring-only station that shows the waiting-for-ring
+     * picture between calls and the door during one (see RingOnlyFeed).
+     */
+    private async ringOnlyFeedStream(cameraEntityId: string, skipArm: boolean): Promise<MediaObject> {
+        const feed = new RingOnlyFeed({
+            ffmpegPath: await sdk.mediaManager.getFFmpegPath(),
+            placeholderPath: await waitingForRingPicturePath(),
+            callActive: async () => {
+                const state = await this.provider.callHa(`/api/states/${encodeURIComponent(cameraEntityId)}`);
+                return state?.attributes?.door_call_active === true;
+            },
+            liveInputArguments: async () => {
+                if (!skipArm && !this.provider.streamAutoArmSuppressed()) {
+                    try {
+                        await this.provider.ensureStreaming(this.doorNativeId);
+                    }
+                    catch (e) {
+                        this.console.warn('arming HA streaming failed', e);
+                    }
+                }
+                const cached = await this.provider.getResolvedConfigForNativeId(this.doorNativeId);
+                if (!isValidRtspUrl(cached.rtspUrl))
+                    await this.provider.refreshAutoConfig();
+                const rtspUrl = await this.getRtspUrl();
+                return [...RTSP_FFMPEG_INPUT_OPTIONS, '-i', rtspUrl];
+            },
+            console: this.console,
+        });
+        const ffmpegInput: FFmpegInput = {
+            inputArguments: await feed.open(),
+            mediaStreamOptions: {
+                ...this.streamOptions(),
+                id: 'ring-only-feed',
+                container: undefined,
+            },
+        };
+        try {
+            return await sdk.mediaManager.createFFmpegMediaObject(ffmpegInput, {
+                sourceId: this.id,
+            });
+        }
+        catch (e) {
+            feed.close('creating the media object failed');
+            throw e;
+        }
     }
 
     private async fetchHaEntityPicture(entityId: string): Promise<Buffer | undefined> {
@@ -1749,6 +2230,7 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
             sending: false,
             stopped: false,
             stderr: '',
+            stats: newTalkbackStats(),
         };
 
         try {
@@ -1760,6 +2242,11 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
                 '-loglevel',
                 'warning',
                 '-nostdin',
+                // Hand each decoded microphone frame on at once.
+                '-fflags',
+                'nobuffer',
+                '-flags',
+                'low_delay',
                 ...inputArguments,
                 '-vn',
                 '-ac',
@@ -1768,6 +2255,8 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
                 '8000',
                 '-acodec',
                 'pcm_s16le',
+                '-flush_packets',
+                '1',
                 '-f',
                 's16le',
                 'pipe:1',
@@ -1901,7 +2390,7 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
             }
             catch (e) {
                 lastError = e;
-                await sleep(500);
+                await sleep(TALK_START_RETRY_MS);
             }
         } while (Date.now() < deadline);
         throw lastError;
@@ -1913,14 +2402,18 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
 
         const chunkMs = Math.max(40, Math.min(250, Number(this.provider.getSetting('talkChunkMs')) || 100));
         const bytesPerChunk = Math.max(320, Math.round(8000 * 2 * chunkMs / 1000));
+        session.stats.pcmBytes += chunk.length;
         session.buffer = Buffer.concat([session.buffer, chunk]);
         while (session.buffer.length >= bytesPerChunk) {
             session.queue.push(session.buffer.subarray(0, bytesPerChunk));
             session.buffer = session.buffer.subarray(bytesPerChunk);
         }
 
-        while (session.queue.length > 12)
+        const maxQueued = Math.max(1, Math.ceil(TALK_MAX_QUEUED_MS / chunkMs));
+        while (session.queue.length > maxQueued) {
             session.queue.shift();
+            session.stats.droppedChunks++;
+        }
 
         this.pumpPcm(session).catch(e => this.console.warn('talkback PCM pump failed', e));
     }
@@ -1930,25 +2423,261 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
             return;
         session.sending = true;
         try {
+            if (!session.talkbackStarted && session.queue.length && !session.stopped && this.intercom === session) {
+                await this.startHaTalkbackWithRetry(session.targetData);
+                session.talkbackStarted = true;
+                // Speech captured while the call was being answered is already
+                // late; the door hears live speech instead of that backlog.
+                session.queue.length = 0;
+                this.console.log(`ABB HA intercom session ${session.talkbackSessionId} started after first PCM`);
+            }
             while (!session.stopped && this.intercom === session && session.queue.length) {
-                const pcm = session.queue.shift();
-                if (!pcm)
-                    continue;
-                if (!session.talkbackStarted) {
-                    await this.startHaTalkbackWithRetry(session.targetData);
-                    session.talkbackStarted = true;
-                    this.console.log(`ABB HA intercom session ${session.talkbackSessionId} started after first PCM`);
-                }
+                // One call carries everything queued, so a slow HA round trip
+                // cannot let a backlog build up behind it.
+                const pcm = Buffer.concat(session.queue.splice(0));
+                const sentAt = Date.now();
                 await this.provider.callHaService('abb_welcome', 'talk_pcm16le', {
                     ...session.targetData,
                     pcm16le: pcm.toString('base64'),
                 });
+                this.recordTalkbackCall(session, Date.now() - sentAt);
             }
         }
         finally {
             session.sending = false;
         }
     }
+
+    private recordTalkbackCall(session: IntercomSession, rttMs: number): void {
+        const stats = session.stats;
+        stats.calls++;
+        stats.rttTotalMs += rttMs;
+        stats.rttMaxMs = Math.max(stats.rttMaxMs, rttMs);
+        const elapsed = Date.now() - stats.windowStartedAt;
+        if (elapsed < TALK_STATS_INTERVAL_MS)
+            return;
+        this.console.log(
+            `talkback ${session.talkbackSessionId}: received ${(stats.pcmBytes / 16000).toFixed(2)} s of speech in ${(elapsed / 1000).toFixed(2)} s, `
+            + `dropped ${stats.droppedChunks} late chunks, ${stats.calls} HA calls rtt avg ${Math.round(stats.rttTotalMs / stats.calls)} ms max ${stats.rttMaxMs} ms`,
+        );
+        session.stats = newTalkbackStats();
+    }
 }
+
+// 640x480 "Waiting for a ring" picture shown by a ring-only station between
+// rings, when its indoor station cannot be called and sends no video.
+const WAITING_FOR_RING_JPEG = Buffer.from([
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7',
+    'Pj4+JS5ESUM8SDc9Pjv/2wBDAQoLCw4NDhwQEBw7KCIoOzs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7',
+    'Ozs7Ozs7Ozv/wAARCAHgAoADASIAAhEBAxEB/8QAHAABAQADAQEBAQAAAAAAAAAAAAEEBQYHAwII/8QATRAAAgICAQIEBAIHBAQK',
+    'CQUAAAECEQMEBQYhEhMxQQdRYYEUcSIyNnORobEVFiOyJjXR4TM0QlRlcnSSk6MXJDdSZIKiwfBDRGJ1w//EABkBAQEAAwEAAAAA',
+    'AAAAAAAAAAABAgQFA//EACURAQACAgEEAQUBAQAAAAAAAAABEQIDBCExQVETEhQiIzJhgf/aAAwDAQACEQMRAD8A8uABmxAAAAAA',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    'AAAABaFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFA',
+    'AKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoUUAShRQBKFFAEoUUAShRQBKFFAE',
+    'oUUAShRQBKFFAEoUUAShRQBKFFAEoUUAShRQBKFFAEoUUAShRQBKFFAEoUUAShRQBKFFAEoUUAShRQBKFFAEoUUAShRQBKFFAEoU',
+    'UAShRQBKFFAEoUUAShRQBKFFAEoUUAShRQBKFFAEoUUAShRQBKFFAEoUUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    'AAAAAAADL1eK395KWvqznFptTaqLp06bpPv7WBiA6PD0bsS8X4jbxwqq8EXO/nd1Xt8z6/3L/wCkP/J/3lqS4cuDqP7l/wDSH/k/',
+    '7z55ujcygng3IZJX3U4OCr803/QVJcObBn7fCcjpW8utNwVvxw/SVL1br0Xv3owCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    'AAAAAAAAAAAAACgCAoAgKAICgCAoAgKAICgCAoAgKAICgCAoAgKAICgCAoAgKAICgCAoAh+8GDLs544MMHkyTdJL3/8Az5n5Ox4b',
+    'Qx8JxmTf23WSeNSkmknBeqirp23Vr50va3YiyZp8uO4DU43W/G8o4SlGLcoTpwgn6Jr3ft8rfZN0z573V6jPwaGBSSfeeVOn6+iT',
+    'T+Ttv7Gk5Pldnk87lkk44ruGFN+GNXX5vu+/19l2MIWle2fm57lc8FGe7kSTu4JQf8Uk/sfH+0+R/wCfbP8A40v9pjAWtMn+0+R/',
+    '59s/+NL/AGn1w85ymv4vBu5HdX42p+nyu6+xggWU6PR6vyxajvYFkikl48SqXZPu03Tt16VXf8jO2+J47ntd7ejkhDK7SnFUpSu/',
+    '01V39fXvffsccZGlyGzx2dZdfI4u03G34ZV7Ne/q/wAr7UL9pXp+NrU2NHO8OzjePIknTp2n7prs/sfE7bYw4ep+GhlxtY8qbcbp',
+    '+CS7OLa70+z9vZ17HFyjLHNwmnGUW001TTXqmhMUsTb8goIICgCAoAgKAICgCAoAgKAICgCAoAgKAICgCAoAgKAICgCAoAgKAICg',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2/TOitvlY5JpvHrrzH2dN32Vr079/rTPt1VyH4ndWpjlePB+tT7Ob9',
+    'fR06Xb5p2bPpTDHX4rLt5EsayTbc2+zhFVb70qfi/wDyjkcuSebLPLkdzyNyk6q23bfYs9ITvL8gAih+8WHLml4ccHJr1r0X5v2P',
+    'zCDyZIwVJyaSv07nRYsccWKOOCpRVIsRZM00GbWzYK8zG4p+j9V/FHzOlaTTi0mmqafozntnD5GxPHdpPs/o+6/kJiiJt8wAQbPp',
+    '/kP7P5OPjlWHN+hkt0lfo/VLs/d+ibM7q7RWLax7kU6zLwzdOk0lTv6r2+j+pzx2XJRfJdKRzNrNljjhlbTSppLxPt27Lxdv/uWO',
+    'sUk9JcaACKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQoABQo',
+    'ABQoABQoABQoABQoABQoDseP/Yuf7jN/WRxx2PHfsZP9xm/rI46iz4SAChRFWMnCalF0000/k0b/AAbENjEpQauk2k7afyZz9FjJ',
+    'wkpQbi16NOmixNExbosmSGKDlkkope7Zz+fLLNmlkl2cndfJey/gSc55H4pylJpVbbbPzQmbIigChRAOx4/9i5/uM39ZHHUdjx37',
+    'GT/cZv6yLCS44ChRFAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAKFAAAAAAAAAAAAAAAAAAAA',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAHY8d+xk/3Gb+sjjjseO/Yyf7jN/WRxxZ8JAACKAAAAAAAAHY8d+xk/3Gb+sjjjseO/Yyf7jN/W',
+    'RYSXHAAigAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtCgIC0KAgLQoCAtCgIC0KAgLQoCAtCgIC0KAgLQoCAtCgIC0',
+    'KAgLQoCAtCgIC0KAgLQoCAtCgIC0KA7Djv2Mn+4zf1kccdlx37GS/cZf6yOOos+EhAWjacB0/t9Qb619deDHGnmzNWsa+f1b70vf',
+    '6JNrDPOMInLKaiGURMzUd2qN1q9HdQ7eJ5MfF5opOmsrWJ3SfpJptd/Wq/gek8dxfDdHcYsmXJhxySaybWVJTyNq2l7127RV+nu7',
+    'b0+98TdHDl8Ojo5tpJtOc5rEmk+zXZtp9/VJrt2+XNnmbtkzGjG49y2/gwxi85r/AByOx0X1HrYZZcnGZHGNWsc4Tfd12UW2/X2R',
+    'pMmOeHLLHkhLHkg3GUZJppp000/Rpnour8UdWeVrb4zNhx1aeLKsjbtdqaj2q+9/Y6DJHgeseOlCOTDtxSaU4qsuFt+qtXFtx91T',
+    'r0aJ93v1z+7Co9wfDhn/ABl1eMA3vUvSu305mi5y/EauSlDYUaV13i1bp+td+67r0aWjo6WGzHZjGWM3EtXLGcZqY6odjx37GT/c',
+    'Zv6yOPo7Hjv2Ml+4y/1kekMJcaC0KIqAtCgIC0KAgLQoCAtCgIC0KAgLQoCAtCgIC0KAgLQoCAtCgIC0KAgLQoCAtCgIC0KAgLQo',
+    'CAtCgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADseO/YyX7jL/WRxx2PHfsZL9xl/rI44s+EgPYuL47R6O6dyZci',
+    'ipY8aybORNN5Jpeibq1bqK7evzbb836O1obfVnH4skpJLI8icWk7gnNfa0r+lnYfE7enh4zU0Y+JLZyOc2pNJqCXZr3Tck/o4r7c',
+    'rmTOzbjoiek927orHCc5/wCOF5rmtvm9/Js7OXI4ObeLE52sSdUkuy9Ek2krq33MzhekOX53D+I18ePFru0s2aTSk00mkkm36vvV',
+    'dmrtUOkOFxc7z0NfY76+ODy5YqTTkk0kk0vdtX6drpp0eyE5XL+2rXriLNWr5byyl5Dy3Q3NcTqS2pxw7GKCcsj15NvGlXdppNrv',
+    'fZOkm3SNLo7+3xuytjS2MmDKq/Sg6tWnTXo1aVp2nXc94PK/iFwmPjeXhuYO2Pe8c5Rcm2siacmu3ZO0/V979FSJxObO+fj2RFyu',
+    '7RGuPqxl3OCfG9a9Nxlmxf4eW1KHiTnhyLtaa9GvVNrumrVNo8g3Naeju59TI4vJgySxycW2m02nV12tHa/DDemt3d45+J4541mV',
+    'ydRaaTpfNqSt/wD8V6+2u+I2tDX6o82EpN7OCGSabVJq4dvpUF97Lxr08jLT47wm389cZ+fLlTseO/YyX7jL/WRxx2PHfsZL9xl/',
+    'rI60NKXHAAigAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAUKAAUKAAUKAAUKAAUKAAUKAAUKAAUKAAUKAAUKAAUKAAU',
+    'KAAUKAAUKAAUKAAUKAAUKA7Hjv2Ml+4y/wBZHHHY8f8AsZL9xl/rI46iz4SG86Lz4tfq7j8maXhi5ygnTfeUHFLt820vudX8Udac',
+    '9LQ204+XiyTxyTbtuSTVfSoO/wA0ed48mTDljlxzlDJBqUZRbTTTtNNejTPY45NLrHpecYTiobWPwzSbbw5FTp+jbTp+1pL2ZyeX',
+    'evfhu8R0lu6fzwyw8vO+huV1+J6ijPalGGLPjeF5JOljbaab7elpL2Su26R68eEcho5+N38+lsKsuCbi+zSdejVpOmqadd00zpOF',
+    '+IPJcbh8jcx/2hjVuMsmRrIm2nTk07S79mr7+tJInN4k75jZr70ujdGu8cnqZ5j8SOV193k9fRwSjkemprJOLtKcmrj6eqUVdN92',
+    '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',
+    'x1R1nwnTE5cK9PI5ywtuGvjioY000k7a/OkvQ8Po9m671Ojsi5HNyEsK5lakniTzTUvEoPwVFOn3r27+5zfRPw1jzWjj5Tl8mTFr',
+    'ZO+HDjaUsi+bbuk/ZLu/W12sPPaFHs2Po74ebew+P18mCW0rXhx7zc7XrS8TTa+VHEdcdC5Olp49rWyz2NDNLwqU0vFjlVpOuztJ',
+    '01Xo+3zDkKFHsHS3QnTnJ9I6W7s8b5m1mwtufn5FbtpOlJJei9jXcp0Z0rwnTG3izbeHY5rDruffZqSnV9oJrt8rTA8woUDoOjeF',
+    '43m+YyYOW23q6mHA80prIoejikm32S7gc/Qo9a1OD+F+1sQ0MGfHm2MjUYN7GVOTfok7UW2cx190Pj6Wnh2tLJPJpbEnBKbTljnV',
+    '02vVNXXv2d/MDjKFA6XoHidHm+qcWjyODzteWOcnDxuNtK13TT/mBzVG/wCieU4zhupcO5yuHzNdRaT8Hi8uT9JV713+ve16HpHJ',
+    'fDXpjFu4drIo6HHYIN5k9iSWSTaq5TbpJX6Vdo5/D0101tfEnDxmphx7HGZNR5PDj2ZTTkk+6kpX7LtYGt+JPUXCc/t6kuIj454l',
+    'JZdjy3Dxp1S7pN1T9V79jiqO5+JvTnE9PbHHR4rU/DrPCbyLzJztpxr9ZuvV+h13/o34Db6ahPU4+OPezasXDNLPkaU3FO2vFVW7',
+    'qgPGKFHsnDdBdD7OKepj2IcntYlWWcNp+JP0b8MGklfzv82cD110rHpbmY4dfJOersQ8zC592qdOLfvXbv8AJoDmaFHqvSvwv0Hx',
+    'ePkOoHOeTLBZFgU3COOLVrxNU7ru+6S9DM1+g+iuV5PFk4rZxZ8WBv8AE6uLac1JNNJ2n4k06d3TpoDx6hR6B8TemOG6ewcdLitP',
+    '8O88siyPzJztJRr9ZuvV+h5+AoUAAoUAAoUAAoUAAoUAAoUAAoUAAoUAAoUAAAAAAAAAAAAAAAAAAAAAAAAAAOl+HvIf2d1roScq',
+    'hnk8Evr41S/nX8Dmj6Yc09fPjz45VkxyU4v5NO0/4oD+hN/hY7fVvFco4r/1PDnTbXq34VFfzkzzH4lc1k/v5jlgl34xY1Cn28af',
+    'jb/i0vsd7i+JnSc8UJZOTeObinKD18r8LrurUadHinL70uT5fb35XexmnkSfsm20vsqQHvHN8dh6i0OK2ILxY8e3g2o9vWF91+TT',
+    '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',
+    '+i9LfzNDQotlInTtdmdZs58a4+XUKkvP2dZa6XusruM5fT9FX9zlKFEG4439l+a/PB/nZlbejm5vi+Oz8eo5nr4FhzYlJJ42m+7T',
+    'fo79TnaFAdLvJcbxHBuc45Xg2JzyeBpq1JNpP0denyuzO3lyObent8fx/GbWtkl48ew8UG0n3/Sbaaa97OMoUWynQ6W2+Qz8vqbO',
+    'fDj2N5JQyJ1Bzi7pP5P2Z+uJ4/Z4HblyPJRjr48OOajFzTeWTTSSSbv1u/Tsc5QoWIdTxWvyOXV1sO7p4NvjJU1kyTinhi+7alaa',
+    'a+T+VHL0KIOg4nDiyZ+Z0NLIsnm4pQ17aTmlLtTfu0fvitHYw6G3HV18M+WxZlFwyKMnCFd3FPtd9mc5QoFOm52Wy+nNL8Znjmzr',
+    'Zmp+FpqDr9Xt27Krr37GD1c2+p9y3dOC/wDoRp6FCx0PO6extZtTkNanr5MOKEcymklOkqfe00/4GVs62zn0NqfUGrhxZMeFvDtq',
+    'UVPJNekXTqV/kcpQotlIdTlzQfT8eY8S896v4GvfxXTf5+C/4nL0KIOo3c0VwEuVTXnb+DHrN+9xbU2/zUI/xMDlH/o1wi9qz/50',
+    'aahQG/2M0dfh+nM803HHkyza+aWROv5G03lyObent8fx/GbWtkl48ew8UG0n3/Sbaaa97OMoUWynQ8bsZdne53PmlB5JaOXxPH+q',
+    '2mla+nYx+nf1eWX/AEdl/qjTUKIIdTxWvyOXV1sO7p4NvjJU1kyTinhi+7alaaa+T+VHL0KA6HXxa+5xvIcRpZ4PJHb87X8ckvOg',
+    'k1Sb7XVMmrqZeC4/kMnIKOHJs67wYsLknKTbVuk+yVerOfoUBueUf+jXCL2rP/nQ5xt8bwyb/wD2r/zM01CgOpy7eLR5vgNnO6xw',
+    '0MSk/kmpK/td/Y+048xrbUs+Dj+KWKLcobaxwUa9nd2u33OQoULKb3Qf9rcNt8fHJCG3PZWxCEmorL2aaTfa160fvV1MvBcfyGTk',
+    'FHDk2dd4MWFyTlJtq3SfZKvVnP0KA3PKP/RrhF7Vn/zo+2xmWvw/TmxNNxx5MsmvmllTr+RoKFAdnvLkc29Pb4/j+M2tbJLx49h4',
+    'oNpPv+k200172cpyOxl2uQz5s8oSySm/E8f6ra7Wvp2MehQG541tdL81Tq3gT/77Jxv7L81+eD/OzT0KA3PKP/RrhF7Vn/zo+2fM',
+    'tfiOnM803HHkyya+aWVOv5GgoUgOg5fhNnb5PPvYcmKelnm8i2XkShFPu772mvSqvsZHKx3n1jkfFzXnwxQcbaXiXgSap9nafoa+',
+    'GnwEcqyz5XLPCnbw/h2ptfK7r7mFyu++T5PPuOPgWRqo/JJJJfwSKNtzOnCWjgybGpg0uSyZ/A8WKSSnBr9dpNqPfsaXe08nH7uX',
+    'UzSg8mN03B2n2vs/ufChRBAWhQEBaFAQFoUBAWhQEBaFAQFoUBAWhQAAAAAAAAAAAAAAAAAA2nTOHHn6h1MWbFDJjk3cJpNP9F+q',
+    'YGrB02jsa/LvbwbfF6eHBjxTl+IwYfLeNr0trs/y9zQaejs7+bydXDLLOraXsvm36JfVgfAGZt8VvaM8cNnA4PK6g7TTf0abX8zZ',
+    '8l01n1tDUy4sMVJ4287eaHaV0q791VegGgBky47bjyP9nvC1teNQ8Fr1f1uvvdFx8dt5d+WjDC3sRck4NpU1bdtuu1PvYGKDN0uI',
+    '3+QhLJq67yQi6c21FX8rbSb+hj7OrsamxLX2MU8eWLpwa7gfIGxydP8ALY9Z7E9Kagl4mrXiS+bjdpfYx9XjtvdxZMutglljjcVL',
+    'wtWnJ0lXq7a9gMYGbu8Pv8fijl2tdwxzdKaakr+Vpun9GYQAGwjwXKSxvLHUk4LCs7l4lSg02nd+tJ9vX6Db1tvNs6WCWnhw5M2G',
+    'CwxxJLzE3Sk3dW/duvsBrwbKPTvLzhOUdKbWNtNJq3Tp0rtq0+6swtfWz7eeODBinkyydKMVbYHyBssnTvLYvE56jSjBzbU4tJJW',
+    '+6dXXt6/Q+OlxO/yMJT1ddzhF05tqKv5W2lf0AwwfTY18upnnr54PHkxupRfs/sbfhuCychobew8Sk1jawPzUv07V2m1Xb59gNID',
+    'oNDS2I8JzWn5TlnWTBHwQak2/G+yatM1m7w/Icfijl2tdwxzdKaakr+Vpun9GBhAzdLiN/kISyauu8kIunNtRV/K20m/oY+zrZ9P',
+    'PLBs45YskfWMlTQHyB+seOeXJHHji5zk0lFK22/ZI6PgeE5LR57Tz7OrKGNTabUk/DcXVpNtfcDmgZOHS2d/blh1cM8uS22or0V+',
+    'rfol9WfTd4fkOPxLJs6zhjbpTTUlfytNpMDCBmaXE7/IQlk1tdzhF05tqMU/lbaVnz3NDb4/MsO3glim1aT9GvmmuzX5AY4Nhn4L',
+    'k9bFny5tWUMeu0sknJNJuqrv39V6X6mDDHPJOOPHFzlJpJJW236JID8gz9rhOR0dd7GzrOGNNJvxptN+iaTtfcanBcnvYFn19SUs',
+    'bdKTaj4n9Lav7AYAMjBx+1s7v4HHhb2La8ttRaaTbu6rsmZD4LlFqPaepNYkvE3atL1tq7SrvdAa8H309Ha5DN5OphllnVtL0S+b',
+    'b7JfmbvW47b4/hOYjt4Xjc8WJxdpp/p96abTA50GfqcHyW9hWbX1XLG20pOSipP6W1f2MKcJY5yhKLUotpp+zXqgPyDL1uK3tvBH',
+    'Pr67yY5ZHjTTX6yVtNXaVd7fb6k3uM3eNlBbeB4/MVxdppr6NNpgYoM/U4Pkt7Cs2vqt426UpSUE39Lav7GLs62fUzywbOKWLJH1',
+    'jJUwPkD74NPPtY82TDj8ccEPHkppNL503b+w1tTY2/N8jH4lhxvJkbaSUV6u2/r6eoHwBm7UM647Slk1cOPFJT8vLBJSy06fiadu',
+    'n2VpH0hwHK5dZbEdObxteJW0m180m7f2QGuBu+qMc8vUUseOLnOUMSUUrbfgXZIxNrguT08Dz7GpKONV4mmn4b+aTbX3A14MrS43',
+    'c5CUo6mCWTwq5NUkvzbpL+I3eM3eOcfxeCWNT/Vdpp/k02n/ABAxQAAAAAAAAAAAAAAAAAABaFAQFoUBAWhQEBaFAQFoUBAWhQEN',
+    'v0p+0ul/1pf5Wamj66m1n0dmGzrZPLy423GVJ1ar0dr0YHRcTyvIczyi47fa3NTI35kZ41+gkn+kmkmmvmfnjI6ePpzklL8ROC2U',
+    'sj12lN467Ntp9rs1mx1Fy+1glgybj8uaqShCMLXybSTMTS3tvj8zy6meWKbVNrumvk0+z+4spstnf4/+wsmjp4NxxeZZFPO4tQdN',
+    'NKkqtWTmv9VcM/b8M1f18TMLd5Xe5CMY7Ww5xi7UUlFJ/Okkr+ohyu9j0Hox2H+Hd/oNJ1frTatfZgdBmdqPUd93o14vfz/+D/l6',
+    '/Ym01jxbvOqk9zThCFeinP8ARnX1Xgk/uc497aegtB5X+GWTzFCl61V3V/a6E9/ayaGPRlmb18UnKEKVJu7d1fu/4iynQb741cHx',
+    'K2YbrwvDaevKKh47/Su0+9jW3tLe6h4aKxZo48MVBS2Gm51fgdrs6fY0ulzHIcfili1tlwxt24OKkr+dNNI+G1ubO7sefsZp5MtJ',
+    'KTdUl6JV6fYtlN/De43R56Ww8PKS3Y5H4oynB+Ju000lbX0Phx+dw4DnsuveNSliSS7NRc2q/g6MOXUfLyxeU96bVeG/CvFX/Wq/',
+    '5mHi29jDq59XHkrFncXkjSd07XerVN+wsps+OlKXSnLwk24454JRT9m5NNr7JGlPvi29jDq59XHkrFseHzI0nfhdrvVqm/Y+NEG7',
+    '6lzZHi4vB4n5cdDFJR9raab/AIJGVs/6/wCnf+z6v9TQbO3sbbxPYyeN4saxQ7JVFei7Lv8Am+5+5cjtz2NfYllvJrRhDC/Cv0VF',
+    '2lVU6+tixs47OaXXKyPI3L8d4Lv/AJPjqvyrsZWrFwz9Sfhk1sR8SxqPqoeN+KvtRz62863VurJ/jrJ5vjpfrXd1VevtVGXxr5Lb',
+    '5PJsaWdR3HeRvxqDm2+6V0m3d18rAzellnrk3DxeR+CyeP5XXb7+v8zH1N7TzcZi43kseaGOGRzw58Pdpvs7T9Vfy7m1ebk9LU29',
+    'nms6hKevPDg17inKU6Tl4Y9uy92aPV5vktLXWDX2XDGm2k4RdN93TabX2KPnyujk4zksupkyrI8bVTXumk129uzXYzeDV8dzCXd/',
+    'hbr6KSNTly5M+WWXNklPJN25Sdtv6s+ulvbXH5/P1MzxZGnFtJNNP1TT7NfmQbTicuTD01zUscnGT8mNp96cmmvum0fnjpOXSnLw',
+    'bbjCeCUU/ZuTTa+yRr58lt5IbMJZbjtOLzLwpeJp2vbtX0o/GLb2MOrn1ceSsWx4fMjSd+F2u9Wqb9gOh33xq4PiVsw3XheG09eU',
+    'VDx3+ldp97NXze9r7q01gxZ4LDh8tTztOU0m6dr1ruj46XMchx+KWLW2XDG3bg4qSv5000j4be3sb2d59nLLLkaSt+yXokvRL6ID',
+    'Z9KJvlcrgk88dbI8Hz8ddq+tWfvpFbL6lxOLn/ynmbv0p3f3r196NLiy5MGWOXDklDJB3GUXTT+hsZdR8vLLDK91+LG/EmoRSbqr',
+    'aSp+vvYGVr+P+63IvWvzfxMfO8Pr5VOr+l2fngnJcVy/m3+F/Dd79PMteD73Zq9Xe2tHO8+tnniyO02vdfJr0a+jPru8tv8AIQjj',
+    '2dhzxxdqCSjG/nSSV/UDP5vxrh+I8m/wn4f29PNt+K/r/vG05f3Q0VsX5n4mfk36+XXevpZgaXL7/H45Y9bZcMcnbg0pRv5001Z8',
+    'tvd2t7N521nnlmlSb9l8kvRL6IDadY5smTqPYhOTccajGC9knFN/zbZreN28mhyGHaxQU5YpeLwv0arv/K+5+Nvbz72zPZ2cnjy5',
+    'KcpUldJJdkkvRI/OtsZtTYhsYMjhlg7jJeq9gNrtamlvaG1yfHZM2LypRefXzd68T7NSXqr9n3Njz74mG1r/AIiG/wCBYIeQ8M4K',
+    'HhpVVp/c0W5zHIb+JYtnZcsd34FFRTfzaSSb/M/WrzvJ6eusGDbaxLuoyipJfladfYDd8fvY9/rfX2ceLJjvG01lrxNrE+7r5qjA',
+    '6WzZMvU2N5JuTzrIsjbvxXBt390jW4+S3MW/+Phnk9ltvzJJSfdNP1tejo/Gpt7Gjsx2dbJ4MsLqVJ1aafZpr0bFja6Smuj9569+',
+    'Y9iCzV6+XXa/pZ++KWf+6vMt+LyGsfhv08XiV19qv7Gp0uQ2uOyvJqZ5YpNU6ppr5NPs/ufbNzXI7OPLjzbTlDNFRnHwpKk7SSS7',
+    'd+/agM/Xz6fMYtLjt2ObX2caWLBmxq4tN9vFF9/dd0abbwT1tzNgyNSniyOEmnabTabMzFz/ACmHXjr49txhBeGNRjcV8k6tfxNf',
+    'JuUm5Sbbdtt22wN3HLPH0O4xk0snINSS914E6/ik/sfmcnk6Kx+Nt+XyDhG/ZOFtL7uzWPb2HpLS8z/AWTzfBS/Wqrur9Pa6H4vY',
+    '/BLS8z/A8zzfBS/Xqrur9Pa6A2vVXjW/gUb/AAn4eH4av1fDSuvvf8hzzl/ZnELPf4ryJeO/XwX+hf2sw9XnOS0sCwa+21jTtRlF',
+    'TS/K06+xibGxm288s+xlllySduUnbYGZwG5HU5fE8v8AwGZPDmT9HCXZ39F2f2M3b1pcFw+xrSdZ9zYeO/nig/X7t/wRoqMjd39r',
+    'kMkcm3meWUIKCbSVJe3ZfX1A2+ZYnxXTkc1eU8mVTv0rzVf8j4c/+NfVGeNZPO81LCld1/ya+1ehrcu3nza2DXyZLxa6kscaS8Nu',
+    '33St2/mZX9v8r+GWv+Nn5aXhTpeJL5KVXX3A6ZqP9+9l5LeVat4/A1bn4F6X2uro1GpyHE6WXYlhwclkyZcU8eSGWcGmmu7aST7e',
+    'pqM3IbexuLcyZ5eeqrJFKLVJJVVeyRkbPP8AK7eCWHNttwmqklCMXJfJtJN/ctlMvP410dqeRflvYn+J8P8A73bw39v/ALDVcl0d',
+    'vLPflvPj/D36ePv4q+xrdLkt3jpSlqbEsfjVSVJp/mnaf8Bu8luchKMtvYlk8CqKpJL8kqS/gQfDLhy4ZKOXHODaUkpJptP0ff2Z',
+    '+D77e5sb2SOTZyvJKEFBNpKkvRdj40BAWhQEBaFAQFoUBAWhQEBaFAQFoUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAChQAChQAChQAChQAChQAChQAChQAChQACh',
+    'QAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQAChQACh',
+    'QAChQAChQAChQAChQAChQAChQFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/9k=',
+].join(''), 'base64');
 
 export default AbbDoorbellProvider;

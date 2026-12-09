@@ -18,6 +18,8 @@ runInNewContext(outputText, {
     Buffer,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     require(id) {
         if (id !== '@scrypted/sdk')
             return require(id);
@@ -29,6 +31,9 @@ runInNewContext(outputText, {
                 }
             },
             mediaManager: {
+                async getFFmpegPath() {
+                    return 'ffmpeg';
+                },
                 async createMediaObject(data, mimeType, options) {
                     return { data, mimeType, ...options };
                 },
@@ -41,3 +46,4 @@ runInNewContext(outputText, {
 }, { filename });
 
 module.exports = pluginExports.default;
+module.exports.RingOnlyFeed = pluginExports.RingOnlyFeed;
