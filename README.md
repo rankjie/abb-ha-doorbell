@@ -118,6 +118,12 @@ the updated `lan_rtsp_url` without changing plugin settings. It also subscribes
 to the ABB-only `abb_welcome_discovery_changed` event over the HA WebSocket, so
 it does not subscribe to every Home Assistant entity.
 
+For ring-only Wi-Fi indoor stations on a 2-wire bus without an IP gateway (ABB
+Welcome `1.8.0-dev27` or newer, which reports `ring_only` and
+`door_call_active`), the plugin keeps a single continuous stream up across
+calls: a "Waiting for a ring" picture with silent audio between rings, switching
+automatically to live door video and audio while a call is active.
+
 ## Rebroadcast
 
 For Apple TV/Home Hub homes, do not enable Scrypted Rebroadcast for these ABB
