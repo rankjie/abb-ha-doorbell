@@ -112,3 +112,62 @@ test("the ring-only feed gives ffmpeg its video first, then audio that starts as
     socket.destroy();
     feed.close('test over');
 });
+
+test('a stalled live producer is cancelled when the call ends before it outputs video', async () => {
+    const fs = require('node:fs');
+    const os = require('node:os');
+    const path = require('node:path');
+    const net = require('node:net');
+
+    const fakeFfmpeg = path.join(os.tmpdir(), `fake-ffmpeg-${process.pid}-${Date.now()}.sh`);
+    fs.writeFileSync(
+        fakeFfmpeg,
+        `#!/bin/sh\n`
+        + `for arg in "$@"; do\n`
+        + `  if [ "$arg" = "-loop" ]; then\n`
+        + `    printf '%188s' ''\n`
+        + `    break\n`
+        + `  fi\n`
+        + `done\n`
+        + `exec sleep 10\n`,
+        { mode: 0o755 },
+    );
+
+    let active = true;
+    let liveAttempts = 0;
+    let received = 0;
+    const feed = new AbbDoorbellProvider.RingOnlyFeed({
+        ffmpegPath: fakeFfmpeg,
+        placeholderPath: 'unused.jpg',
+        callActive: async () => active,
+        liveInputArguments: async () => {
+            liveAttempts++;
+            return ['-i', 'rtsp://127.0.0.1/stalled'];
+        },
+        console: { log() {}, warn() {} },
+        pollMs: 25,
+    });
+    try {
+        const inputs = Array.from(await feed.open());
+        const videoPort = Number(inputs.filter(arg => String(arg).startsWith('tcp://'))[0].split(':')[2]);
+        const socket = net.connect(videoPort, '127.0.0.1').on('error', () => {});
+        socket.on('data', chunk => received += chunk.length);
+        const waitUntil = async (fn, timeoutMs = 1500) => {
+            const end = Date.now() + timeoutMs;
+            while (!fn() && Date.now() < end)
+                await new Promise(resolve => setTimeout(resolve, 20));
+        };
+        await waitUntil(() => liveAttempts === 1);
+        assert.equal(liveAttempts, 1, 'live producer was started');
+        await new Promise(resolve => setTimeout(resolve, 80));
+        assert.equal(received, 0, 'stalled live producer has not sent video');
+        active = false;
+        await waitUntil(() => received >= 188);
+        assert.ok(received >= 188, `cancelled stalled live producer and fell back to placeholder (${received} bytes)`);
+        socket.destroy();
+    }
+    finally {
+        feed.close('test over');
+        fs.rmSync(fakeFfmpeg, { force: true });
+    }
+});

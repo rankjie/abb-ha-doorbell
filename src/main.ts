@@ -249,7 +249,14 @@ export class RingOnlyFeed {
 
     async open(): Promise<string[]> {
         this.videoServer = await listenOnLoopback(socket => this.attach('video', socket));
-        this.audioServer = await listenOnLoopback(socket => this.attach('audio', socket));
+        try {
+            this.audioServer = await listenOnLoopback(socket => this.attach('audio', socket));
+        }
+        catch (e) {
+            this.videoServer.close();
+            this.videoServer = undefined;
+            throw e;
+        }
         this.connectTimer = setTimeout(() => this.close('no viewer connected'), FEED_CONNECT_TIMEOUT_MS);
         this.connectTimer.unref?.();
         return [
@@ -296,9 +303,8 @@ export class RingOnlyFeed {
             return;
         this.closed = true;
         this.options.console.log(`ring-only feed closed: ${reason}`);
-        for (const timer of [this.pollTimer, this.connectTimer])
-            if (timer)
-                clearTimeout(timer);
+        if (this.connectTimer)
+            clearTimeout(this.connectTimer);
         if (this.audioTimer)
             clearInterval(this.audioTimer);
         if (this.pollTimer)
@@ -347,11 +353,17 @@ export class RingOnlyFeed {
             }
             catch (e) {
                 this.options.console.warn('ring-only feed: call state read failed', e);
-                active = this.current?.source === 'live';
+                active = (this.next ?? this.current)?.source === 'live';
             }
-            if (this.closed || this.next)
+            if (this.closed)
                 return;
             const want: FeedSource = active ? 'live' : 'placeholder';
+            if (this.next) {
+                if (this.next.source === want)
+                    return;
+                this.stop(this.next);
+                this.next = undefined;
+            }
             if (this.current?.source === want)
                 return;
             if (want === 'placeholder' || Date.now() - this.lastLiveAttempt < FEED_LIVE_RETRY_MS) {
@@ -2380,16 +2392,23 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
         }
     }
 
-    private async startHaTalkbackWithRetry(targetData: Record<string, string>): Promise<void> {
+    private async startHaTalkbackWithRetry(
+        targetData: Record<string, string>,
+        shouldContinue: () => boolean = () => true,
+    ): Promise<boolean> {
         const deadline = Date.now() + 8000;
         let lastError: unknown;
         do {
+            if (!shouldContinue())
+                return false;
             try {
                 await this.provider.callHaService('abb_welcome', 'talk_start', targetData);
-                return;
+                return true;
             }
             catch (e) {
                 lastError = e;
+                if (!shouldContinue())
+                    return false;
                 await sleep(TALK_START_RETRY_MS);
             }
         } while (Date.now() < deadline);
@@ -2424,7 +2443,17 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
         session.sending = true;
         try {
             if (!session.talkbackStarted && session.queue.length && !session.stopped && this.intercom === session) {
-                await this.startHaTalkbackWithRetry(session.targetData);
+                const started = await this.startHaTalkbackWithRetry(
+                    session.targetData,
+                    () => !session.stopped && this.intercom === session,
+                );
+                if (!started)
+                    return;
+                if (session.stopped || this.intercom !== session) {
+                    await this.provider.callHaService('abb_welcome', 'talk_stop', session.targetData)
+                        .catch(e => this.console.warn('HA talk_stop failed', e));
+                    return;
+                }
                 session.talkbackStarted = true;
                 // Speech captured while the call was being answered is already
                 // late; the door hears live speech instead of that backlog.
