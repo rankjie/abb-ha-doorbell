@@ -173,6 +173,8 @@ const FEED_TS_PACKET_BYTES = 188;
 const FEED_POLL_MS = 250;
 const FEED_LIVE_RETRY_MS = 3000;
 const FEED_CONNECT_TIMEOUT_MS = 20000;
+// How long the door's source may run before it shows its first picture.
+const FEED_LIVE_FIRST_PICTURE_MS = 10000;
 // A-law at 8 kHz mono is one byte per sample.
 const FEED_AUDIO_BYTES_PER_SECOND = 8000;
 const FEED_AUDIO_TICK_MS = 20;
@@ -191,6 +193,7 @@ export interface RingOnlyFeedOptions {
     liveInputArguments(): Promise<string[]>;
     console: { log(...args: any[]): void; warn(...args: any[]): void };
     pollMs?: number;
+    liveFirstPictureMs?: number;
 }
 
 interface FeedProducer {
@@ -200,6 +203,8 @@ interface FeedProducer {
     stopped: boolean;
     startedAt: number;
     audioServer?: Server;
+    /** Runs out when the door's source has shown no picture. */
+    firstPicture?: NodeJS.Timeout;
 }
 
 function listenOnLoopback(onConnection: (socket: Socket) => void): Promise<Server> {
@@ -243,6 +248,7 @@ export class RingOnlyFeed {
     private connectTimer?: NodeJS.Timeout;
     private polling = false;
     private lastLiveAttempt = 0;
+    private liveGaveUp = false;
     private closed = false;
 
     constructor(private options: RingOnlyFeedOptions) {}
@@ -357,7 +363,10 @@ export class RingOnlyFeed {
             }
             if (this.closed)
                 return;
-            const want: FeedSource = active ? 'live' : 'placeholder';
+            // A call that showed no picture is left alone until it has ended.
+            if (!active)
+                this.liveGaveUp = false;
+            const want: FeedSource = active && !this.liveGaveUp ? 'live' : 'placeholder';
             if (this.next) {
                 if (this.next.source === want)
                     return;
@@ -433,6 +442,13 @@ export class RingOnlyFeed {
         }
         const child = spawn(this.options.ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         producer.process = child;
+        if (source === 'live') {
+            producer.firstPicture = setTimeout(
+                () => this.liveShowedNothing(producer),
+                this.options.liveFirstPictureMs ?? FEED_LIVE_FIRST_PICTURE_MS,
+            );
+            producer.firstPicture.unref?.();
+        }
         child.stdout.on('data', (chunk: Buffer) => this.onVideo(producer, chunk));
         child.stderr.on('data', (chunk: Buffer) => {
             const text = chunk.toString().trim();
@@ -452,6 +468,8 @@ export class RingOnlyFeed {
             this.doorAudio = [];
             this.doorAudioBytes = 0;
             this.doorAudioPlaying = false;
+            if (producer.firstPicture)
+                clearTimeout(producer.firstPicture);
             this.options.console.log(`ring-only feed now shows the ${producer.source === 'live' ? 'live door' : 'waiting-for-ring picture'}`);
         }
         if (producer !== this.current || !this.video)
@@ -486,10 +504,26 @@ export class RingOnlyFeed {
         }
     }
 
+    /** The door's source has run its time without showing a picture. */
+    private liveShowedNothing(producer: FeedProducer): void {
+        if (this.closed || producer.stopped || producer !== this.next)
+            return;
+        this.options.console.warn('ring-only feed: the door sent no picture, letting go of its call');
+        // A source left waiting holds the door's call for as long as the
+        // viewer stays, and nobody else can use the door meanwhile.
+        this.liveGaveUp = true;
+        this.stop(producer);
+        this.next = undefined;
+        if (!this.current)
+            this.switchTo('placeholder').catch(e => this.close(`placeholder failed: ${e}`));
+    }
+
     private stop(producer?: FeedProducer): void {
         if (!producer || producer.stopped)
             return;
         producer.stopped = true;
+        if (producer.firstPicture)
+            clearTimeout(producer.firstPicture);
         producer.process?.kill('SIGKILL');
         producer.audioServer?.close();
     }

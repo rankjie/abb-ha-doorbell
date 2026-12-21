@@ -171,3 +171,87 @@ test('a stalled live producer is cancelled when the call ends before it outputs 
         fs.rmSync(fakeFfmpeg, { force: true });
     }
 });
+
+/**
+ * A feed whose sources are stand-ins, so a test drives what it shows by
+ * hand: no ffmpeg runs.
+ */
+function feedWithFakeSources() {
+    const state = { active: false, started: [], warnings: [] };
+    const feed = new AbbDoorbellProvider.RingOnlyFeed({
+        ffmpegPath: 'unused',
+        placeholderPath: 'waiting.jpg',
+        callActive: async () => state.active,
+        liveInputArguments: async () => [],
+        console: { log() {}, warn: message => state.warnings.push(String(message)) },
+    });
+    const source = kind => ({
+        source: kind,
+        process: { kill() {} },
+        remainder: Buffer.alloc(0),
+        stopped: false,
+        startedAt: Date.now(),
+    });
+    feed.switchTo = async kind => {
+        state.started.push(kind);
+        feed.next = source(kind);
+    };
+    // The picture is up, as it is once a viewer has connected.
+    feed.current = source('placeholder');
+    return { feed, state };
+}
+
+test('a door source that shows no picture is let go, and left alone until its call ends', async () => {
+    const { feed, state } = feedWithFakeSources();
+    state.active = true;
+    await feed.tick();
+    assert.deepEqual(state.started, ['live']);
+    const door = feed.next;
+
+    feed.liveShowedNothing(door);
+    assert.equal(door.stopped, true, 'its source no longer holds the call');
+    assert.equal(feed.next, undefined);
+    assert.equal(state.warnings.length, 1);
+
+    // The call is still up: do not attach to it again.
+    feed.lastLiveAttempt = 0;
+    await feed.tick();
+    assert.deepEqual(state.started, ['live']);
+
+    // It ended and another one started: that one gets its chance.
+    state.active = false;
+    await feed.tick();
+    state.active = true;
+    feed.lastLiveAttempt = 0;
+    await feed.tick();
+    assert.deepEqual(state.started, ['live', 'live']);
+});
+
+test('a door source that did show its picture is not given up on', async () => {
+    const { feed, state } = feedWithFakeSources();
+    state.active = true;
+    await feed.tick();
+    const door = feed.next;
+    feed.onVideo(door, Buffer.alloc(188));
+    assert.equal(feed.current, door);
+    feed.liveShowedNothing(door);
+    assert.equal(door.stopped, false);
+    assert.deepEqual(state.warnings, []);
+});
+
+test("the door's source gets a time limit for its first picture when it starts", async () => {
+    const feed = new AbbDoorbellProvider.RingOnlyFeed({
+        // Not ffmpeg: it exits at once, which is all this test needs.
+        ffmpegPath: process.execPath,
+        placeholderPath: 'unused.jpg',
+        callActive: async () => true,
+        liveInputArguments: async () => [],
+        console: { log() {}, warn() {} },
+        liveFirstPictureMs: 60000,
+    });
+    await feed.switchTo('live', []);
+    const door = feed.next;
+    assert.ok(door.firstPicture, 'the limit is running');
+    feed.close('test over');
+    assert.equal(door.stopped, true);
+});
