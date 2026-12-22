@@ -67,6 +67,18 @@ test('a ring-only station during its call streams the switching feed too', async
     feedInputs(await doorbell.getVideoStream(homeKitRequest()));
 });
 
+test('the ring-only feed rejects an HA poll missing door_call_active', async t => {
+    const { doorbell, camera } = await doorbellWithCamera({ ring_only: true, door_call_active: true });
+    const open = t.mock.method(AbbDoorbellProvider.RingOnlyFeed.prototype, 'open', async () => []);
+    await doorbell.getVideoStream(homeKitRequest());
+    const { callActive } = open.mock.calls[0].this.options;
+
+    delete camera.attributes.door_call_active;
+    await assert.rejects(callActive(), /door_call_active/);
+    camera.attributes.door_call_active = false;
+    assert.equal(await callActive(), false);
+});
+
 test('a station without ring_only streams the station as before', async () => {
     const { doorbell } = await doorbellWithCamera();
     const media = await doorbell.getVideoStream(homeKitRequest());
@@ -225,6 +237,21 @@ test('a door source that shows no picture is let go, and left alone until its ca
     feed.lastLiveAttempt = 0;
     await feed.tick();
     assert.deepEqual(state.started, ['live', 'live']);
+});
+
+test('a failed HA poll cannot restart a stalled source on the same call', async t => {
+    const { feed, state } = feedWithFakeSources();
+    state.active = true;
+    await feed.tick();
+    feed.liveShowedNothing(feed.next);
+    feed.lastLiveAttempt = 0;
+
+    t.mock.method(feed.options, 'callActive', async () => {
+        throw new Error('HA unavailable');
+    }, { times: 1 });
+    await feed.tick();
+    await feed.tick();
+    assert.deepEqual(state.started, ['live']);
 });
 
 test('a door source that did show its picture is not given up on', async () => {

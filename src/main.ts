@@ -359,12 +359,14 @@ export class RingOnlyFeed {
             }
             catch (e) {
                 this.options.console.warn('ring-only feed: call state read failed', e);
-                active = (this.next ?? this.current)?.source === 'live';
+                if (!this.closed && !this.current && !this.next)
+                    await this.switchTo('placeholder');
+                return;
             }
             if (this.closed)
                 return;
             // A call that showed no picture is left alone until it has ended.
-            if (!active)
+            if (active === false)
                 this.liveGaveUp = false;
             const want: FeedSource = active && !this.liveGaveUp ? 'live' : 'placeholder';
             if (this.next) {
@@ -2198,7 +2200,10 @@ class AbbDoorbell extends ScryptedDeviceBase implements VideoCamera, Camera, Int
             placeholderPath: await waitingForRingPicturePath(),
             callActive: async () => {
                 const state = await this.provider.callHa(`/api/states/${encodeURIComponent(cameraEntityId)}`);
-                return state?.attributes?.door_call_active === true;
+                const active = state?.attributes?.door_call_active;
+                if (typeof active !== 'boolean')
+                    throw new Error(`Expected a boolean door_call_active for ${cameraEntityId}`);
+                return active;
             },
             liveInputArguments: async () => {
                 if (!skipArm && !this.provider.streamAutoArmSuppressed()) {
