@@ -36,6 +36,7 @@ const LOCK_NATIVE_ID_PREFIX = 'lock-';
 // A door opener is momentary: the lock reads unlocked for the station's open time.
 const LOCK_RELOCK_MS = 5000;
 const AUTO_DISCOVERY_TTL_MS = 30_000;
+const PARTIAL_DISCOVERY_RETRY_MS = 5000;
 const DEVICE_REFRESH_VERSION = '2026-05-25-multi-station-media-ids';
 const LAST_DISCOVERED_CONFIG_STORAGE_KEY = 'lastDiscoveredConfig';
 const HA_DISCOVERY_EVENT = 'abb_welcome_discovery_changed';
@@ -102,6 +103,10 @@ interface AutoConfig {
     rtspUrl: string;
     cameras: DiscoveredCamera[];
     summary: string;
+}
+
+interface DiscoverAutoConfigOptions {
+    allowRemoval?: boolean;
 }
 
 interface DiscoveredCamera {
@@ -805,6 +810,9 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
     private autoConfig?: AutoConfig;
     private autoConfigExpires = 0;
     private autoConfigPromise?: Promise<AutoConfig>;
+    private lastDiscoveryRetainedCached = false;
+    private partialDiscoveryRetryTimer?: NodeJS.Timeout;
+    private syncDevicePromise?: Promise<void>;
     private haEventSocket?: any;
     private haEventReconnectTimer?: NodeJS.Timeout;
     private haEventSocketGeneration = 0;
@@ -880,8 +888,9 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
 
     async putSetting(key: string, value: SettingValue): Promise<void> {
         if (key === 'refreshDiscovery') {
+            this.clearPartialDiscoveryRetry();
             this.clearAutoConfig();
-            await this.getAutoConfig();
+            await this.getAutoConfig({ allowRemoval: true });
             await this.syncDevice();
             this.restartPolling();
             return;
@@ -949,7 +958,7 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
                 title: 'Refresh Discovery',
                 group: 'Connection',
                 type: 'button',
-                description: 'Re-read ABB Welcome entities from Home Assistant.',
+                description: 'Re-read ABB Welcome entities from Home Assistant and remove stations that no longer exist.',
             },
             {
                 key: 'rtspUrl',
@@ -1105,13 +1114,14 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
         }
     }
 
-    async getAutoConfig(): Promise<AutoConfig> {
+    async getAutoConfig(options?: DiscoverAutoConfigOptions): Promise<AutoConfig> {
+        const allowRemoval = options?.allowRemoval === true;
         const now = Date.now();
-        if (this.autoConfig && now < this.autoConfigExpires)
+        if (!allowRemoval && this.autoConfig && now < this.autoConfigExpires)
             return this.autoConfig;
-        if (this.autoConfigPromise)
+        if (!allowRemoval && this.autoConfigPromise)
             return this.autoConfigPromise;
-        this.autoConfigPromise = this.discoverAutoConfig()
+        const promise = this.discoverAutoConfig({ allowRemoval })
             .then(config => {
                 this.autoConfig = config;
                 this.autoConfigExpires = Date.now() + AUTO_DISCOVERY_TTL_MS;
@@ -1119,9 +1129,28 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
                 return config;
             })
             .finally(() => {
-                this.autoConfigPromise = undefined;
+                if (this.autoConfigPromise === promise)
+                    this.autoConfigPromise = undefined;
             });
-        return this.autoConfigPromise;
+        this.autoConfigPromise = promise;
+        return promise;
+    }
+
+    private clearPartialDiscoveryRetry(): void {
+        if (this.partialDiscoveryRetryTimer) {
+            clearTimeout(this.partialDiscoveryRetryTimer);
+            this.partialDiscoveryRetryTimer = undefined;
+        }
+    }
+
+    private schedulePartialDiscoveryRetry(): void {
+        this.clearPartialDiscoveryRetry();
+        this.partialDiscoveryRetryTimer = setTimeout(() => {
+            this.partialDiscoveryRetryTimer = undefined;
+            this.handleHaDiscoveryChanged({ reason: 'partial_discovery_retry' })
+                .catch(e => this.console?.warn('partial discovery retry failed', e));
+        }, PARTIAL_DISCOVERY_RETRY_MS);
+        this.partialDiscoveryRetryTimer.unref?.();
     }
 
     private saveLastGoodAutoConfig(config: AutoConfig): void {
@@ -1138,10 +1167,10 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
             const parsed = JSON.parse(raw);
             if (isStoredAutoConfig(parsed))
                 return parsed;
-            this.console.warn('stored ABB discovery cache is invalid; ignoring it');
+            this.console?.warn('stored ABB discovery cache is invalid; ignoring it');
         }
         catch (e) {
-            this.console.warn('stored ABB discovery cache could not be parsed; ignoring it', e);
+            this.console?.warn('stored ABB discovery cache could not be parsed; ignoring it', e);
         }
         return undefined;
     }
@@ -1158,6 +1187,7 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
 
     private stopHaEventSocket(): void {
         this.haEventSocketGeneration++;
+        this.clearPartialDiscoveryRetry();
         if (this.haEventReconnectTimer) {
             clearTimeout(this.haEventReconnectTimer);
             this.haEventReconnectTimer = undefined;
@@ -1286,11 +1316,17 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
     }
 
     private async handleHaDiscoveryChanged(data: Record<string, any>): Promise<void> {
-        this.console.log(`HA ABB discovery changed: ${data.reason || 'unknown'}`);
+        const reason = String(data.reason || 'unknown');
+        this.console.log(`HA ABB discovery changed: ${reason}`);
+        this.clearPartialDiscoveryRetry();
         this.clearAutoConfig();
         await this.getAutoConfig()
             .then(() => this.syncDevice())
             .then(() => this.restartPolling())
+            .then(() => {
+                if (this.lastDiscoveryRetainedCached && reason !== 'partial_discovery_retry')
+                    this.schedulePartialDiscoveryRetry();
+            })
             .catch(e => this.console.warn('HA discovery refresh after event failed', e));
     }
 
@@ -1339,13 +1375,17 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
         return camera ? cameraNativeId(camera, config.cameraEntityId) : NATIVE_ID;
     }
 
-    private async discoverAutoConfig(): Promise<AutoConfig> {
+    private async discoverAutoConfig(options?: DiscoverAutoConfigOptions): Promise<AutoConfig> {
+        const allowRemoval = options?.allowRemoval === true;
         const states = await this.callHa('/api/states') as HaState[];
         if (!Array.isArray(states))
             throw new Error('Home Assistant did not return a state list');
 
         const cameras = states.filter(isAbbCamera).sort((a, b) => cameraSortScore(a).localeCompare(cameraSortScore(b)));
-        const discoveredCameras: DiscoveredCamera[] = cameras.map(state => ({
+        if (!cameras.length)
+            throw new Error('No ABB Welcome camera entity was found in Home Assistant');
+
+        const liveCameras: DiscoveredCamera[] = cameras.map(state => ({
             entityId: state.entity_id,
             name: friendlyName(state),
             stationId: stationIdFromCamera(state),
@@ -1355,11 +1395,64 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
                 ? state.attributes.unlock_button_entity_id
                 : undefined,
         }));
+
+        const previous = allowRemoval ? undefined : this.getLastGoodAutoConfig();
+        const previousCameras = previous?.cameras || [];
+        const previousStationCounts = new Map<string, number>();
+        for (const item of previousCameras) {
+            if (item.stationId)
+                previousStationCounts.set(item.stationId, (previousStationCounts.get(item.stationId) || 0) + 1);
+        }
+        const liveStationCounts = new Map<string, number>();
+        for (const item of liveCameras) {
+            if (item.stationId)
+                liveStationCounts.set(item.stationId, (liveStationCounts.get(item.stationId) || 0) + 1);
+        }
+        const previousByEntityId = new Map(previousCameras.map(item => [item.entityId, item]));
+        const matchedPrevious = new Set<DiscoveredCamera>();
+        let matchedPrimaryEntityId = '';
+        let retainedLock = false;
+
+        const discoveredCameras: DiscoveredCamera[] = liveCameras.map(live => {
+            let prev = previousByEntityId.get(live.entityId);
+            if (!prev && live.stationId
+                && previousStationCounts.get(live.stationId) === 1
+                && liveStationCounts.get(live.stationId) === 1) {
+                prev = previousCameras.find(item => item.stationId === live.stationId);
+            }
+            if (!prev)
+                return live;
+
+            matchedPrevious.add(prev);
+            if (previous && prev.entityId === previous.cameraEntityId)
+                matchedPrimaryEntityId = live.entityId;
+            if (!live.unlockButtonEntityId && prev.unlockButtonEntityId)
+                retainedLock = true;
+            return {
+                ...live,
+                rtspUrl: live.rtspUrl || prev.rtspUrl,
+                imageEntityId: live.imageEntityId || prev.imageEntityId,
+                unlockButtonEntityId: live.unlockButtonEntityId || prev.unlockButtonEntityId,
+            };
+        });
+
+        const retainedCameras: DiscoveredCamera[] = [];
+        for (const prev of previousCameras) {
+            if (!matchedPrevious.has(prev)) {
+                discoveredCameras.push(prev);
+                retainedCameras.push(prev);
+            }
+        }
+
         const manualCamera = this.getSetting('cameraEntityId').trim();
-        const camera = cameras.find(state => state.entity_id === manualCamera)
-            || cameras[0];
-        if (!camera)
-            throw new Error('No ABB Welcome camera entity was found in Home Assistant');
+        const primaryCamera = discoveredCameras.find(item => item.entityId === manualCamera)
+            || (!allowRemoval && matchedPrimaryEntityId
+                ? discoveredCameras.find(item => item.entityId === matchedPrimaryEntityId)
+                : undefined)
+            || (!allowRemoval && previous?.cameraEntityId
+                ? discoveredCameras.find(item => item.entityId === previous.cameraEntityId)
+                : undefined)
+            || discoveredCameras[0];
 
         const image = this.findConfiguredOrAutoState(
             states,
@@ -1385,27 +1478,41 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
             ),
         );
 
-        const attrs = camera.attributes || {};
-        const rtspUrl = isValidRtspUrl(attrs.lan_rtsp_url) ? attrs.lan_rtsp_url : '';
-        const stationId = stationIdFromCamera(camera);
+        const imageEntityId = image?.entity_id || (!allowRemoval ? previous?.imageEntityId || '' : '');
+        const streamingSwitchEntityId = streamingSwitch?.entity_id || (!allowRemoval ? previous?.streamingSwitchEntityId || '' : '');
+        const ringSensorEntityId = ringSensor?.entity_id || (!allowRemoval ? previous?.ringSensorEntityId || '' : '');
+        const retainedStreamingSwitch = !streamingSwitch && !!streamingSwitchEntityId;
+
+        this.lastDiscoveryRetainedCached = retainedCameras.length > 0 || retainedLock || retainedStreamingSwitch;
+        if (retainedCameras.length) {
+            this.console?.warn(
+                `HA discovery returned ${liveCameras.length} camera(s), missing previously discovered ` +
+                `${retainedCameras.map(item => item.entityId).join(', ')}; keeping cached device(s) to preserve ` +
+                'Scrypted/HomeKit identities (use Refresh Discovery to remove deleted stations)',
+            );
+        }
+
+        const rtspUrl = primaryCamera.rtspUrl;
+        const stationId = primaryCamera.stationId;
+        const retainedIds = new Set(retainedCameras.map(item => item.entityId));
         const cameraList = discoveredCameras
-            .map(item => `${htmlEscape(item.name)} (${htmlEscape(item.entityId)})`)
+            .map(item => `${htmlEscape(item.name)} (${htmlEscape(item.entityId)})${retainedIds.has(item.entityId) ? ' [cached]' : ''}`)
             .join('<br>');
         const summary = [
-            `Selected camera: ${htmlEscape(camera.entity_id)}`,
+            `Selected camera: ${htmlEscape(primaryCamera.entityId)}`,
             `Discovered cameras: ${discoveredCameras.length}`,
             cameraList || 'No camera list available',
-            streamingSwitch ? `Streaming switch: ${htmlEscape(streamingSwitch.entity_id)}` : 'Streaming switch: not found',
-            ringSensor ? `Ring sensor: ${htmlEscape(ringSensor.entity_id)}` : 'Ring sensor: not found',
-            image ? `Snapshot image: ${htmlEscape(image.entity_id)}` : 'Snapshot image: camera snapshot fallback',
+            streamingSwitchEntityId ? `Streaming switch: ${htmlEscape(streamingSwitchEntityId)}` : 'Streaming switch: not found',
+            ringSensorEntityId ? `Ring sensor: ${htmlEscape(ringSensorEntityId)}` : 'Ring sensor: not found',
+            imageEntityId ? `Snapshot image: ${htmlEscape(imageEntityId)}` : 'Snapshot image: camera snapshot fallback',
             rtspUrl ? `RTSP: ${htmlEscape(rtspUrl)}` : 'RTSP: waiting for HA lan_rtsp_url',
         ].join('<br>');
 
         return {
-            cameraEntityId: camera.entity_id,
-            imageEntityId: image?.entity_id || '',
-            streamingSwitchEntityId: streamingSwitch?.entity_id || '',
-            ringSensorEntityId: ringSensor?.entity_id || '',
+            cameraEntityId: primaryCamera.entityId,
+            imageEntityId,
+            streamingSwitchEntityId,
+            ringSensorEntityId,
             stationId,
             rtspUrl,
             cameras: discoveredCameras,
@@ -1490,6 +1597,19 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
     }
 
     async syncDevice(): Promise<void> {
+        const previous = this.syncDevicePromise || Promise.resolve();
+        const run = previous.catch(() => {}).then(() => this.runSyncDevice());
+        this.syncDevicePromise = run;
+        try {
+            await run;
+        }
+        finally {
+            if (this.syncDevicePromise === run)
+                this.syncDevicePromise = undefined;
+        }
+    }
+
+    private async runSyncDevice(): Promise<void> {
         const configuredName = this.getSetting('deviceName');
         const needsRefresh = this.storage.getItem('deviceRefreshVersion') !== DEVICE_REFRESH_VERSION;
         let config: AutoConfig | undefined;
@@ -1612,10 +1732,11 @@ class AbbDoorbellProvider extends ScryptedDeviceBase implements DeviceProvider, 
                 continue;
             this.ensureDoorbellScryptedDefaults(device.nativeId)
                 .catch(e => this.console.warn(`Scrypted default setup failed for ${device.name}`, e));
-            setTimeout(() => {
+            const timer = setTimeout(() => {
                 this.ensureDoorbellScryptedDefaults(device.nativeId)
                     .catch(e => this.console.warn(`delayed Scrypted default setup failed for ${device.name}`, e));
             }, HOMEKIT_TRANSCODING_ENSURE_DELAY_MS);
+            timer.unref?.();
         }
     }
 
